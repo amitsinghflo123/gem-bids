@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GeM Bid Program Flow</title>
+<style>
+/* One column of numbered steps in the real order of `run`, with what each step saves on the right.
+   Plain HTML/CSS: works offline. */
+:root {
+  --bg: #f4f6f8; --card: #ffffff; --fg: #1b2430; --muted: #5b6878; --line: #d6dce4;
+  --s1: #1f6feb; --s2: #bf5700; --s3: #8250df; --s4: #9a6700; --s5: #57606a; --s6: #1a7f37;
+  --save: #eef6ee; --saveline: #a6d3ae; --stop: #fff4e5; --stopline: #f0b46a; --fast: #eef4ff; --fastline: #9cbcf0;
+  --font: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --mono: Consolas, "Cascadia Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11161c; --card: #19212b; --fg: #e6edf3; --muted: #9aa7b6; --line: #2d3846;
+    --s1: #58a6ff; --s2: #f0883e; --s3: #bc8cff; --s4: #d4a72c; --s5: #8b949e; --s6: #3fb950;
+    --save: #142419; --saveline: #2f5e3a; --stop: #2a2013; --stopline: #8a6a3a; --fast: #131d2c; --fastline: #2f4f7a;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--font); font-size: 15px; line-height: 1.55; }
+.wrap { max-width: 980px; margin: 0 auto; padding: 32px 16px 56px; display: grid; gap: 30px; }
+h1 { margin: 0; font-size: 30px; }
+h2 { margin: 0 0 12px; font-size: 21px; }
+p { margin: 0; }
+.lede { color: var(--muted); max-width: 72ch; }
+code { font-family: var(--mono); font-size: .92em; background: color-mix(in srgb, var(--line) 60%, transparent); padding: 1px 6px; border-radius: 4px; }
+
+.flow { display: grid; }
+.start { justify-self: center; background: var(--fg); color: var(--bg); padding: 12px 22px; border-radius: 999px; font-family: var(--mono); font-size: 16px; }
+.arrow { justify-self: center; color: var(--muted); font-size: 22px; line-height: 1; padding: 6px 0; }
+.step { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 14px; align-items: stretch; }
+.box { background: var(--card); border: 1px solid var(--line); border-left: 6px solid var(--c); border-radius: 10px; padding: 14px 16px; display: grid; gap: 6px; }
+.box .t { display: flex; align-items: baseline; gap: 10px; font-weight: 700; font-size: 17px; flex-wrap: wrap; }
+.box .n { color: var(--c); font-family: var(--mono); font-size: 14px; }
+.box ul { margin: 0; padding-left: 18px; }
+.box li { margin: 2px 0; }
+.tag { font-size: 12px; font-weight: 600; border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; color: var(--muted); }
+.tag.par { border-color: var(--fastline); background: var(--fast); color: var(--fg); }
+.time { color: var(--muted); font-size: 13px; }
+.skip { font-size: 13px; color: var(--muted); }
+.saves { background: var(--save); border: 1px dashed var(--saveline); border-radius: 10px; padding: 12px 14px; font-size: 14px; display: grid; gap: 4px; align-content: start; }
+.saves b { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.optional .box { border-style: dashed; border-left-style: solid; }
+
+/* how the 3 workers work */
+.workers { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr); gap: 10px; align-items: center; }
+.lane { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 6px; min-width: 0; }
+.lane b { font-size: 15px; }
+.lane span { color: var(--muted); font-size: 14px; }
+.w { font-family: var(--mono); font-size: 13px; background: var(--fast); border: 1px solid var(--fastline); border-radius: 6px; padding: 4px 8px; }
+.to { color: var(--muted); font-size: 22px; text-align: center; }
+
+.out { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+.file { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 4px; }
+.file .name { font-family: var(--mono); font-weight: 600; word-break: break-all; }
+.file span { color: var(--muted); font-size: 14px; }
+
+.pdf { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chip { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font-size: 14px; flex: 1 1 150px; min-width: 0; }
+.chip b { display: block; }
+
+.stopbox { background: var(--stop); border: 1px solid var(--stopline); border-radius: 10px; padding: 14px 16px; display: grid; gap: 8px; }
+.cmd { font-family: var(--mono); background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow-x: auto; white-space: pre; }
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-size: 12px; letter-spacing: .05em; text-transform: uppercase; }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+@media (max-width: 680px) {
+  .step { grid-template-columns: 1fr; }
+  .workers { grid-template-columns: 1fr; }
+  .to { transform: rotate(90deg); }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header style="display:grid;gap:8px">
+    <h1>How your GeM bid program works</h1>
+    <p class="lede">You type one command and the program runs these steps from top to bottom. Each thing it finishes is saved at once, so if it stops, the next run carries on from that point.</p>
+  </header>
+
+  <section>
+    <h2>The steps of <code>python -m gem_bids run</code></h2>
+    <div class="flow">
+
+      <div class="start">python -m gem_bids run</div>
+      <div class="arrow">▼</div>
+
+      <div class="step">
+        <div class="box" style="--c: var(--s1)">
+          <div class="t"><span class="n">STEP 1</span>Listing: get the list of open bids <span class="tag">1 at a time</span></div>
+          <ul>
+            <li>Asks GeM how many bids are open (about 47,000)</li>
+            <li>Reads the list one <b>closing date</b> at a time, 10 bids per page</li>
+            <li>Keeps for each bid: number, title, buyer, quantity, end date, PDF link</li>
+          </ul>
+          <span class="time">⏱ about 2 h for a full read · bar "Listing"</span>
+          <span class="skip">↻ skips closing dates already read in the last 12 h</span>
+        </div>
+        <div class="saves"><b>Saved to</b>data\bids.db → <code>bids</code><span class="skip">the same bid again is updated, never duplicated</span></div>
+      </div>
+      <div class="arrow">▼</div>
+
+      <div class="step">
+        <div class="box" style="--c: var(--s2)">
+          <div class="t"><span class="n">STEP 2</span>PDFs: download and extract <span class="tag par">3 workers</span></div>
+          <ul>
+            <li>Downloads every bid and RA PDF that isn't saved yet</li>
+            <li><b>Extracts at once:</b> sections, paragraphs, tables, links, plus 98 fixed columns</li>
+            <li>Now the PDF's end date is known, so an <b>extension is visible for free</b>: the listing's end date is later than the PDF's</li>
+          </ul>
+          <span class="time">⏱ about 2.5 PDFs/s · bar "PDFs"</span>
+          <span class="skip">↻ PDFs already on disk are never downloaded again</span>
+        </div>
+        <div class="saves"><b>Saved to</b>data\pdfs\ (original PDFs)<br>data\bids.db → <code>documents</code></div>
+      </div>
+      <div class="arrow">▼</div>
+
+      <div class="step">
+        <div class="box" style="--c: var(--s3)">
+          <div class="t"><span class="n">STEP 3</span>Corrigenda: check for changes <span class="tag par">3 workers</span></div>
+          <ul>
+            <li>A corrigendum is the buyer's official change after publishing: <b>extension</b> (new dates) or <b>document</b> (new terms PDF)</li>
+            <li><b>Always checked:</b> bids with a visible extension, and bids whose listing changed</li>
+            <li><b>Plus up to 3,000 others per run:</b> never-checked bids first, then the oldest checks</li>
+          </ul>
+          <span class="time">⏱ minutes, not hours · bar "Corrigenda"</span>
+          <span class="skip">↻ skips bids checked in the last 3 days, unless they changed</span>
+        </div>
+        <div class="saves"><b>Saved to</b>data\bids.db → <code>corrigenda</code><span class="skip">gives the current <code>end_at</code>, <code>opening_at</code> and <code>buyer_terms</code></span></div>
+      </div>
+      <div class="arrow">▼</div>
+
+      <div class="step">
+        <div class="box" style="--c: var(--s4)">
+          <div class="t"><span class="n">STEP 4</span>Amendment PDFs <span class="tag par">3 workers</span></div>
+          <ul>
+            <li>Downloads and reads the new PDFs that Step 3 found (usually only a few)</li>
+          </ul>
+        </div>
+        <div class="saves"><b>Saved to</b>data\pdfs\corrigendum\</div>
+      </div>
+      <div class="arrow">▼</div>
+
+      <div class="step optional">
+        <div class="box" style="--c: var(--s5)">
+          <div class="t"><span class="n">STEP 5</span>Attachments <span class="tag">off by default</span></div>
+          <ul>
+            <li>Files the PDF links to: buyer ATC, specifications, BOQ</li>
+            <li>Only when <code>GEM_DOWNLOAD_ATTACHMENTS=true</code>, or with <code>python -m gem_bids attachments</code></li>
+          </ul>
+        </div>
+        <div class="saves"><b>Saved to</b>data\attachments\</div>
+      </div>
+      <div class="arrow">▼</div>
+
+      <div class="step">
+        <div class="box" style="--c: var(--s6)">
+          <div class="t"><span class="n">STEP 6</span>Export: write the output files</div>
+          <ul>
+            <li>Takes <b>all open bids</b> from the database, old and new together</li>
+            <li>Writes a new folder and prints <code>Done. Results: …</code></li>
+          </ul>
+          <span class="time">⏱ seconds to a few minutes</span>
+        </div>
+        <div class="saves"><b>Saved to</b>data\exports\structured_&lt;date&gt;_&lt;time&gt;\</div>
+      </div>
+
+    </div>
+  </section>
+
+  <section>
+    <h2>How the 3 workers stay fast and safe</h2>
+    <div class="workers">
+      <div class="lane">
+        <b>3 workers download</b>
+        <div class="w">worker 1 → GeM</div>
+        <div class="w">worker 2 → GeM</div>
+        <div class="w">worker 3 → GeM</div>
+        <span>They only download. They never write to your files.</span>
+      </div>
+      <div class="to">→</div>
+      <div class="lane">
+        <b>One shared speed limit</b>
+        <span>All workers together: at most <b>2.5 requests per second</b>.</span>
+        <span>GeM answers with errors (HTTP 500)? The speed is <b>halved</b> at once, then slowly rises again.</span>
+      </div>
+      <div class="to">→</div>
+      <div class="lane">
+        <b>Main program saves</b>
+        <span>One at a time: writes the PDF file, reads it, saves to <code>bids.db</code>.</span>
+        <span>So data can't be mixed up or half-written.</span>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>What you get (in the newest <code>structured_…</code> folder)</h2>
+    <div class="out">
+      <div class="file"><div class="name">bids\GEM_2026_B_7934877.json</div><span>One file per bid, easy to read.</span></div>
+      <div class="file"><div class="name">bids.jsonl</div><span>All bids in one file, one line each, for loading into LEAP.</span></div>
+      <div class="file"><div class="name">pdf_fields_long.csv</div><span>Every PDF field: section, group, label, value. Opens in Excel.</span></div>
+      <div class="file"><div class="name">pdf_text_long.csv · pdf_tables_long.csv · attachments.csv</div><span>Paragraphs and terms, tables (delivery places), and linked files.</span></div>
+    </div>
+    <div class="pdf" style="margin-top:12px">
+      <div class="chip"><b>listing</b>98 fixed columns: dates, buyer, emails, EMD, turnover, MSE, warranty…</div>
+      <div class="chip"><b>dates_note</b>Plain words when a bid was extended</div>
+      <div class="chip"><b>document</b>The bid PDF: sections, paragraphs, tables, links</div>
+      <div class="chip"><b>corrigenda</b>Every change, newest first, with any amendment PDF</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>If the program stops</h2>
+    <div class="stopbox">
+      <p>Ctrl+C, a lost internet connection, or the PC sleeping: <b>nothing finished is lost.</b> Run the same command again:</p>
+      <div class="cmd">cd C:\Users\amits\Desktop\bidding
+python -m gem_bids run</div>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>Step</th><th>On the next run</th></tr></thead>
+          <tbody>
+            <tr><td>1 Listing</td><td>Skips closing dates already read in the last 12 h</td></tr>
+            <tr><td>2 PDFs</td><td>Downloads only the missing ones</td></tr>
+            <tr><td>3 Corrigenda</td><td>Skips bids checked in the last 3 days, unless they changed</td></tr>
+            <tr><td>6 Export</td><td>Includes everything collected so far</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="skip">Don't add <code>--fresh</code> (it reads the whole list again), and don't delete <code>data\bids.db</code> (it holds the progress).</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Speed settings in <code>.env</code></h2>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Setting</th><th>Now</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>GEM_WORKERS</code></td><td class="num">3</td><td>Requests at the same time. 1 = the old one-at-a-time speed; 6 = maximum</td></tr>
+          <tr><td><code>GEM_MAX_REQUESTS_PER_SEC</code></td><td class="num">2.5</td><td>Total speed limit for all workers (maximum 4)</td></tr>
+          <tr><td><code>GEM_CORRIGENDUM_DAILY_BUDGET</code></td><td class="num">3000</td><td>Extra corrigendum checks per run, on top of the bids that visibly changed</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Reading a progress bar</h2>
+    <div class="cmd">PDFs      :  12%|██▍       | 2480/20500 [16:31&lt;2:00:12,  2.50pdf/s]</div>
+    <div class="tablewrap" style="margin-top:10px">
+      <table>
+        <tbody>
+          <tr><td><code>2480/20500</code></td><td>done / total</td></tr>
+          <tr><td><code>16:31</code></td><td>time spent on this step</td></tr>
+          <tr><td><code>2:00:12</code></td><td><b>time left (ETA)</b> for this step</td></tr>
+          <tr><td><code>2.50pdf/s</code></td><td>speed (before the change it was about 0.65)</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+</div>
+</body>
+</html>

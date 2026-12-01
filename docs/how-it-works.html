@@ -1,0 +1,1040 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>GeM Bid Sync Flow</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&family=Source+Sans+3:wght@400;600;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: a live walkthrough player on top (pipeline strip + step text + animated scene),
+   then reference flowcharts below. Colour tells you WHERE work happens:
+   blue = GeM website, amber = PDF reading, green = database, purple = loops/workers. */
+:root {
+  --bg: #f4f6f9;
+  --panel: #ffffff;
+  --ink: #17202e;
+  --muted: #566173;
+  --line: #cfd6e1;
+  --web: #1f5fbf;      --web-soft: #e5eefb;
+  --pdf: #b8640b;      --pdf-soft: #fbefe1;
+  --db: #12795a;       --db-soft: #e2f4ed;
+  --loop: #7a4fc4;     --loop-soft: #f1ebfb;
+  --bad: #c0362c;      --bad-soft: #fbe6e4;
+  --code-bg: #eef1f6;
+  --term-bg: #0f141b;  --term-fg: #d7dee8;  --term-dim: #7f8b9c;  --term-ok: #5fd39c;  --term-warn: #f2b84b;
+  --paper: #ffffff;    --paper-ink: #1b1b1b;  --paper-line: #555555;  --paper-head: #f2f2f2;
+  --display: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
+  --body: "Source Sans 3", "Segoe UI", system-ui, sans-serif;
+  --mono: "JetBrains Mono", Consolas, "Courier New", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11151c; --panel: #192029; --ink: #e6ebf2; --muted: #9aa6b8; --line: #2f3a49;
+    --web: #6ea6ff; --web-soft: #1a2a44;
+    --pdf: #f0a24a; --pdf-soft: #382816;
+    --db: #4cc79c;  --db-soft: #133227;
+    --loop: #b394f0; --loop-soft: #2a2140;
+    --bad: #ff7b70; --bad-soft: #3d1d1b;
+    --code-bg: #0d1117;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11151c; --panel: #192029; --ink: #e6ebf2; --muted: #9aa6b8; --line: #2f3a49;
+  --web: #6ea6ff; --web-soft: #1a2a44;
+  --pdf: #f0a24a; --pdf-soft: #382816;
+  --db: #4cc79c;  --db-soft: #133227;
+  --loop: #b394f0; --loop-soft: #2a2140;
+  --bad: #ff7b70; --bad-soft: #3d1d1b;
+  --code-bg: #0d1117;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--ink); font-family: var(--body); font-size: 17px; line-height: 1.6; }
+.wrap {
+  max-width: 1080px; margin: 0 auto;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 36px 72px;
+  display: flex; flex-direction: column; gap: 56px;
+}
+.narrow { max-width: 880px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 56px; }
+h1, h2, h3 { font-family: var(--display); text-wrap: balance; line-height: 1.15; margin: 0; }
+h1 { font-size: clamp(2rem, 5vw, 2.9rem); font-weight: 800; letter-spacing: -0.01em; }
+h2 { font-size: clamp(1.45rem, 3.4vw, 1.85rem); font-weight: 800; }
+h3 { font-size: 1.1rem; font-weight: 600; }
+p { margin: 0; max-width: 68ch; }
+code, .mono { font-family: var(--mono); font-size: 0.86em; }
+code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+.eyebrow { font-family: var(--mono); font-size: 0.75rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+section { display: flex; flex-direction: column; gap: 18px; }
+.lead { font-size: 1.12rem; color: var(--muted); }
+hr { border: none; border-top: 1px solid var(--line); margin: 0; }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--web); outline-offset: 2px; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 10px 18px; font-size: 0.92rem; }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.sw { width: 14px; height: 14px; border-radius: 3px; border: 2px solid; }
+.sw.web { background: var(--web-soft); border-color: var(--web); }
+.sw.pdf { background: var(--pdf-soft); border-color: var(--pdf); }
+.sw.db  { background: var(--db-soft);  border-color: var(--db); }
+.sw.loop{ background: var(--loop-soft); border-color: var(--loop); border-style: dashed; }
+
+/* ------------------------------------------------------------- PLAYER */
+.player {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.strip-wrap { overflow-x: auto; border-bottom: 1px solid var(--line); background: var(--bg); }
+.strip { display: flex; align-items: center; gap: 0; padding: 14px 16px; min-width: 860px; }
+.stage {
+  flex: 1 1 0; display: flex; flex-direction: column; align-items: center; gap: 4px;
+  font-size: 0.78rem; font-weight: 600; color: var(--muted); text-align: center; line-height: 1.2;
+  transition: color .3s;
+}
+.stage .ic {
+  width: 44px; height: 44px; border-radius: 12px; border: 2px solid var(--line); background: var(--panel);
+  display: flex; align-items: center; justify-content: center; font-family: var(--mono); font-size: 0.8rem; font-weight: 600;
+  transition: all .3s;
+}
+.stage.on { color: var(--ink); }
+.stage.on .ic { transform: scale(1.12); box-shadow: 0 0 0 5px var(--glow, transparent); }
+.stage.web.on .ic  { border-color: var(--web);  background: var(--web-soft);  color: var(--web);  --glow: var(--web-soft); }
+.stage.pdf.on .ic  { border-color: var(--pdf);  background: var(--pdf-soft);  color: var(--pdf);  --glow: var(--pdf-soft); }
+.stage.db.on .ic   { border-color: var(--db);   background: var(--db-soft);   color: var(--db);   --glow: var(--db-soft); }
+.stage.loop.on .ic { border-color: var(--loop); background: var(--loop-soft); color: var(--loop); --glow: var(--loop-soft); }
+.stage.ink.on .ic  { border-color: var(--ink);  background: var(--ink);       color: var(--bg);   --glow: var(--line); }
+.link { flex: 0 0 22px; height: 2px; background: var(--line); margin-bottom: 18px; }
+
+.pbody { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); min-height: 430px; }
+@media (max-width: 800px) { .pbody { grid-template-columns: 1fr; } }
+.ptext { padding: 22px 22px 18px; display: flex; flex-direction: column; gap: 12px; border-right: 1px solid var(--line); min-width: 0; }
+@media (max-width: 800px) { .ptext { border-right: none; border-bottom: 1px solid var(--line); } }
+.stepno { font-family: var(--mono); font-size: 0.78rem; color: var(--muted); letter-spacing: 0.08em; }
+.ptext h3 { font-size: 1.45rem; font-weight: 800; }
+.ptext .say { font-size: 1.02rem; }
+.meta { display: flex; flex-direction: column; gap: 6px; margin-top: auto; padding-top: 8px; }
+.meta div { font-size: 0.85rem; color: var(--muted); }
+.meta b { color: var(--ink); font-weight: 600; }
+.meta code { font-size: 0.78rem; }
+
+.pscene { padding: 18px; background: var(--bg); position: relative; min-width: 0; display: flex; }
+.scene { display: none; width: 100%; flex-direction: column; gap: 12px; min-width: 0; }
+.scene.cur { display: flex; }
+
+.controls {
+  display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--line); flex-wrap: wrap;
+}
+.btn {
+  font: 600 0.92rem var(--body); border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+  padding: 7px 14px; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+}
+.btn:hover { border-color: var(--web); color: var(--web); }
+.btn.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); min-width: 104px; justify-content: center; }
+.btn.primary:hover { opacity: 0.9; color: var(--bg); }
+.dots { display: flex; gap: 5px; flex-wrap: wrap; flex: 1; justify-content: center; min-width: 0; }
+.dot { width: 22px; height: 6px; border-radius: 3px; background: var(--line); border: none; padding: 0; cursor: pointer; }
+.dot.done { background: var(--muted); }
+.dot.cur { background: var(--web); }
+.timer { height: 3px; background: var(--line); }
+.timer i { display: block; height: 100%; width: 0; background: var(--web); }
+.hint { font-size: 0.8rem; color: var(--muted); }
+
+/* reveal-on-step: elements with data-at appear one after another */
+.scene [data-at] { opacity: 0; transform: translateY(6px); transition: opacity .45s, transform .45s; }
+.scene [data-at].on { opacity: 1; transform: none; }
+
+/* scene building blocks */
+.term {
+  background: var(--term-bg); color: var(--term-fg); border-radius: 10px; padding: 14px 16px;
+  font-family: var(--mono); font-size: 0.8rem; line-height: 1.7; overflow-x: auto; min-width: 0;
+}
+.term .p { color: var(--term-dim); } .term .ok { color: var(--term-ok); } .term .warn { color: var(--term-warn); }
+.term .cmd { color: #ffe08a; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; font-size: 0.9rem; }
+.kv dt { color: var(--muted); } .kv dd { margin: 0; font-family: var(--mono); font-size: 0.84rem; }
+.browser { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--panel); }
+.browser .bar { display: flex; align-items: center; gap: 8px; padding: 7px 10px; background: var(--code-bg); font-family: var(--mono); font-size: 0.78rem; color: var(--muted); }
+.browser .bar i { width: 9px; height: 9px; border-radius: 50%; background: var(--line); display: inline-block; }
+.browser .bar span { background: var(--panel); border-radius: 6px; padding: 2px 10px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser pre { margin: 0; padding: 12px; font-family: var(--mono); font-size: 0.76rem; overflow-x: auto; color: var(--muted); }
+.mark { background: var(--pdf-soft); color: var(--pdf); border-radius: 3px; padding: 0 3px; font-weight: 600; }
+.pill { display: inline-block; font: 600 0.7rem var(--mono); padding: 1px 7px; border-radius: 999px; letter-spacing: 0.04em; }
+.pill.new { background: var(--db-soft); color: var(--db); }
+.pill.upd { background: var(--pdf-soft); color: var(--pdf); }
+.pill.same { background: var(--code-bg); color: var(--muted); }
+.pill.bad { background: var(--bad-soft); color: var(--bad); }
+.pill.web { background: var(--web-soft); color: var(--web); }
+
+.counters { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+@media (max-width: 480px) { .counters { grid-template-columns: 1fr; } }
+.counter { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.counter .l { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.counter .v { font-family: var(--display); font-weight: 800; font-size: 1.45rem; font-variant-numeric: tabular-nums; }
+.bar { height: 10px; border-radius: 5px; background: var(--line); overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0; background: var(--web); transition: width .2s linear; }
+
+.cols2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 480px) { .cols2 { grid-template-columns: 1fr; } }
+.list { display: flex; flex-direction: column; gap: 4px; font-family: var(--mono); font-size: 0.76rem; }
+.list div { padding: 3px 8px; border-radius: 5px; background: var(--panel); border: 1px solid var(--line); display: flex; justify-content: space-between; gap: 8px; }
+.list .rep { border-color: var(--bad); background: var(--bad-soft); color: var(--bad); }
+.list .okk { border-color: var(--db); }
+.list .gone { border-style: dashed; color: var(--muted); background: transparent; }
+.score { font-family: var(--display); font-weight: 800; font-size: 1.2rem; }
+.score.bad { color: var(--bad); } .score.good { color: var(--db); }
+
+table.dbt { width: 100%; border-collapse: collapse; font-size: 0.8rem; background: var(--panel); border-radius: 10px; overflow: hidden; }
+.dbwrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
+table.dbt th, table.dbt td { padding: 6px 9px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+table.dbt th { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); background: var(--code-bg); }
+table.dbt td { font-family: var(--mono); font-size: 0.74rem; }
+
+.lanes { display: flex; flex-direction: column; gap: 6px; }
+.gate {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-radius: 10px;
+  border: 2px solid var(--ink); background: var(--panel); font-size: 0.85rem; font-weight: 600;
+}
+.gate .light { width: 14px; height: 14px; border-radius: 50%; background: var(--line); transition: background .1s; flex: 0 0 auto; }
+.gate .light.go { background: var(--db); }
+.lane { display: grid; grid-template-columns: 74px 1fr 92px; align-items: center; gap: 8px; font-size: 0.78rem; }
+.lane .nm { font-weight: 600; color: var(--loop); }
+.lane .track { height: 18px; border-radius: 5px; background: var(--panel); border: 1px solid var(--line); overflow: hidden; }
+.lane .track i { display: block; height: 100%; width: 0; background: var(--web-soft); border-right: 2px solid var(--web); }
+.lane .st { font-family: var(--mono); font-size: 0.7rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lane .st.ok { color: var(--db); }
+
+.timeline { display: flex; flex-direction: column; gap: 8px; }
+.tl { display: flex; align-items: center; gap: 10px; font-size: 0.88rem; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+.tl .when { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); min-width: 56px; }
+
+/* mock PDF page */
+.paper {
+  background: var(--paper); color: var(--paper-ink); border-radius: 6px; padding: 14px; font-size: 0.8rem;
+  box-shadow: 0 6px 18px rgba(0,0,0,0.12); position: relative; min-width: 0;
+}
+.paper .ph { font-weight: 700; text-align: center; padding: 6px; border: 1px solid var(--paper-line); border-bottom: none; background: var(--paper-head); }
+.paper .r { display: grid; grid-template-columns: 55% 45%; position: relative; }
+.paper .c { padding: 5px 8px; border: 1px solid var(--paper-line); border-top: none; transition: border-color .4s, box-shadow .4s; }
+.paper .c + .c { border-left: none; }
+.paper .ph + .r .c { border-top: 1px solid var(--paper-line); }
+.paper .hi { color: #888; transition: opacity .4s, text-decoration-color .4s; }
+.paper.lines .c { border-left-color: var(--pdf); border-right-color: var(--pdf); box-shadow: inset 2px 0 0 #e08a1e, inset -2px 0 0 #e08a1e; }
+.paper .rowtag {
+  position: absolute; right: -6px; top: 50%; transform: translate(100%, -50%); font: 600 0.66rem var(--mono); color: var(--pdf);
+  white-space: nowrap;
+}
+.paper .w { border-radius: 2px; transition: outline-color .3s, background .3s; outline: 1.5px solid transparent; }
+.paper.words .w { outline-color: #2b6fd6; background: rgba(43,111,214,0.10); }
+.paper.dropped .hi { opacity: 0.25; text-decoration: line-through; }
+.paper .glyph { font-size: 0.62rem; color: #2b6fd6; font-family: var(--mono); }
+.scene-paper { padding-right: 52px; }
+
+pre.json {
+  margin: 0; background: var(--code-bg); border-radius: 8px; padding: 12px 14px; overflow-x: auto;
+  font-family: var(--mono); font-size: 0.76rem; line-height: 1.6; color: var(--ink); min-width: 0;
+}
+.json .k { color: var(--web); } .json .s { color: var(--db); } .json .c { color: var(--muted); } .json .n { color: var(--pdf); }
+.json span[data-at] { display: inline; }
+
+.conv { display: flex; flex-direction: column; gap: 8px; }
+.cv { display: grid; grid-template-columns: 1fr 26px 1fr; align-items: center; gap: 8px; font-family: var(--mono); font-size: 0.78rem; }
+.cv .from, .cv .to { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; min-width: 0; overflow-wrap: anywhere; }
+.cv .to { border-color: var(--db); color: var(--db); }
+.cv .ar { text-align: center; color: var(--muted); }
+.cv .lab { grid-column: 1 / -1; font-family: var(--body); font-size: 0.74rem; color: var(--muted); margin-bottom: -4px; }
+
+.tree { font-family: var(--mono); font-size: 0.8rem; line-height: 1.8; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; overflow-x: auto; }
+.tree .dim { color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { font: 600 0.72rem var(--mono); padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); }
+.chip.ok { border-color: var(--db); color: var(--db); background: var(--db-soft); }
+.chip.skip { color: var(--muted); border-style: dashed; }
+.chip.stop { border-color: var(--bad); color: var(--bad); background: var(--bad-soft); }
+.chip.now { border-color: var(--web); color: var(--web); background: var(--web-soft); }
+.rowlab { font-size: 0.8rem; font-weight: 600; color: var(--muted); }
+.strike { text-decoration: line-through; color: var(--muted); }
+
+/* ------------------------------------------------------- REFERENCE FLOWCHARTS */
+.flow { display: flex; flex-direction: column; align-items: stretch; }
+.node { background: var(--panel); border: 2px solid var(--line); border-radius: 10px; padding: 12px 16px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.node .t { font-weight: 700; font-size: 1.02rem; }
+.node .d { color: var(--muted); font-size: 0.95rem; }
+.node .f { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); }
+.node.web { border-color: var(--web); background: var(--web-soft); }
+.node.pdf { border-color: var(--pdf); background: var(--pdf-soft); }
+.node.db  { border-color: var(--db);  background: var(--db-soft); }
+.node.start { border-color: var(--ink); background: var(--ink); color: var(--bg); border-radius: 999px; align-items: center; text-align: center; }
+.node.start .d { color: var(--bg); opacity: 0.8; }
+.node.end { border-style: double; border-width: 4px; border-color: var(--db); text-align: center; align-items: center; }
+.arrow { align-self: center; width: 2px; height: 26px; background: var(--muted); position: relative; margin-bottom: 7px; }
+.arrow::after { content: ""; position: absolute; left: 50%; bottom: -7px; transform: translateX(-50%); border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 8px solid var(--muted); }
+.step { display: grid; grid-template-columns: 44px 1fr; gap: 12px; align-items: stretch; }
+.num { font-family: var(--display); font-weight: 800; font-size: 1.3rem; color: var(--muted); display: flex; align-items: center; justify-content: center; }
+.step.skip .node { opacity: 0.55; border-style: dashed; }
+.loop { border: 2px dashed var(--loop); background: var(--loop-soft); border-radius: 12px; padding: 30px 14px 14px; position: relative; display: flex; flex-direction: column; min-width: 0; }
+.loop > .lt { position: absolute; top: 6px; left: 12px; right: 12px; font-family: var(--mono); font-size: 0.76rem; font-weight: 600; color: var(--loop); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.loop .loop { background: var(--panel); }
+.loop .loop .loop { background: var(--loop-soft); }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.row3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+@media (max-width: 640px) { .row2, .row3 { grid-template-columns: 1fr; } }
+.decision { border: 2px solid var(--ink); border-radius: 10px; padding: 10px 14px; text-align: center; font-weight: 700; background: var(--panel); }
+.decision::before { content: "?"; font-family: var(--display); color: var(--muted); margin-right: 6px; }
+.branch { font-family: var(--mono); font-size: 0.78rem; color: var(--muted); text-align: center; padding: 4px 0; }
+.callout { border-left: 4px solid var(--loop); background: var(--panel); padding: 12px 16px; border-radius: 0 8px 8px 0; }
+.callout.pdf { border-left-color: var(--pdf); } .callout.db { border-left-color: var(--db); } .callout.web { border-left-color: var(--web); }
+.scroll { overflow-x: auto; }
+table.t { width: 100%; border-collapse: collapse; font-size: 0.94rem; min-width: 520px; }
+table.t th, table.t td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+table.t th { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; }
+table.t td:first-child { font-family: var(--mono); font-size: 0.84rem; white-space: nowrap; }
+.toc { display: flex; flex-wrap: wrap; gap: 8px; }
+.toc a { text-decoration: none; color: var(--ink); border: 1px solid var(--line); background: var(--panel); padding: 5px 12px; border-radius: 999px; font-size: 0.9rem; }
+.toc a:hover, .toc a:focus-visible { border-color: var(--web); color: var(--web); outline: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .scene [data-at], .stage .ic, .bar i, .paper .c, .paper .w { transition: none !important; }
+}
+</style>
+
+<div class="wrap">
+
+<header style="display:flex;flex-direction:column;gap:16px">
+  <div class="eyebrow">python -m gem_bids run · from start to end</div>
+  <h1>GeM Bid Sync, step by step</h1>
+  <p class="lead">Press <b>Play</b> and watch one run of the program: it opens the GeM website, collects every open bid, downloads each PDF, reads it with PyMuPDF, and saves it all into one database. Below the player, every part is drawn again as a flowchart.</p>
+  <div class="legend" aria-label="Colour legend">
+    <span><i class="sw web"></i>GeM website</span>
+    <span><i class="sw pdf"></i>Reading a PDF</span>
+    <span><i class="sw db"></i>Database (data\bids.db)</span>
+    <span><i class="sw loop"></i>Loops and workers</span>
+  </div>
+</header>
+
+<!-- ================================================================ PLAYER -->
+<section id="live" aria-label="Live walkthrough">
+  <div class="player">
+    <div class="strip-wrap">
+      <div class="strip" id="strip">
+        <div class="stage ink" data-s="cmd"><div class="ic">&gt;_</div>Your<br>command</div><div class="link"></div>
+        <div class="stage web" data-s="web"><div class="ic">www</div>GeM<br>website</div><div class="link"></div>
+        <div class="stage loop" data-s="list"><div class="ic">1..n</div>Listing<br>loop</div><div class="link"></div>
+        <div class="stage db" data-s="db"><div class="ic">DB</div>Database<br>bids.db</div><div class="link"></div>
+        <div class="stage loop" data-s="work"><div class="ic">x6</div>Workers +<br>speed gate</div><div class="link"></div>
+        <div class="stage pdf" data-s="pdf"><div class="ic">PDF</div>PyMuPDF<br>reader</div><div class="link"></div>
+        <div class="stage web" data-s="corr"><div class="ic">±</div>Corrigenda<br>check</div><div class="link"></div>
+        <div class="stage db" data-s="export"><div class="ic">{ }</div>Export<br>files</div>
+      </div>
+    </div>
+    <div class="timer"><i id="timer"></i></div>
+    <div class="pbody">
+      <div class="ptext">
+        <div class="stepno" id="stepno">STEP 1 OF 15</div>
+        <h3 id="stitle"></h3>
+        <p class="say" id="ssay"></p>
+        <div class="meta">
+          <div><b>In the code:</b> <code id="scode"></code></div>
+          <div id="stermrow"><b>In your terminal:</b> <code id="sterm"></code></div>
+        </div>
+      </div>
+      <div class="pscene" id="scenes">
+
+        <!-- 1 start -->
+        <div class="scene">
+          <div class="term">
+            <div data-at="0"><span class="p">PS C:\Users\amits\Desktop\bidding&gt;</span> <span class="cmd">python -m gem_bids run</span></div>
+            <div data-at="900" class="p">… reading .env</div>
+          </div>
+          <div class="card" data-at="1500">
+            <div class="eyebrow" style="margin-bottom:8px">Settings loaded from .env</div>
+            <dl class="kv">
+              <dt>Speed</dt><dd>2 requests / second (GEM_MAX_REQUESTS_PER_SEC)</dd>
+              <dt>Workers</dt><dd>6 at the same time (GEM_WORKERS)</dd>
+              <dt>Wait for answer</dt><dd>30 seconds max (GEM_TIMEOUT)</dd>
+              <dt>Resume window</dt><dd>12 hours (GEM_LISTING_RESUME_HOURS)</dd>
+              <dt>Save to</dt><dd>data\  (bids.db, pdfs\, exports\)</dd>
+            </dl>
+          </div>
+        </div>
+
+        <!-- 2 csrf -->
+        <div class="scene">
+          <div class="browser" data-at="0">
+            <div class="bar"><i></i><i></i><i></i><span>GET https://bidplus.gem.gov.in/all-bids</span></div>
+<pre>&lt;html&gt; … All Bids …
+&lt;script&gt;
+  var data = { …,
+    'csrf_bd_gem_nk' : '<span class="mark" data-at="1200">8f3a91c2d07b4e65a1f0</span>',
+  … }
+&lt;/script&gt;</pre>
+          </div>
+          <div class="card" data-at="2200"><b>Token saved.</b> It is sent back with every list and corrigendum request. If GeM rejects it later (HTTP 403/419), the program simply opens the page again for a fresh token.</div>
+          <div class="term" data-at="3000"><span class="ok">INFO</span>    new GeM session, csrf token acquired<br><span class="ok">INFO</span>    GeM reports 45536 ongoing bids/RAs</div>
+        </div>
+
+        <!-- 3 listing loop -->
+        <div class="scene">
+          <div class="counters">
+            <div class="counter"><div class="l">Loop 1 · end date</div><div class="v" id="c-day">2026-10-26</div></div>
+            <div class="counter"><div class="l">Loop 2 · page</div><div class="v" id="c-page">1</div></div>
+            <div class="counter"><div class="l">Bids collected</div><div class="v" id="c-bids">0</div></div>
+          </div>
+          <div class="bar"><i id="c-bar"></i></div>
+<pre class="json" data-at="300"><span class="c">// POST /all-bids-data  {page: 37, byEndDate: 2026-10-27 → 2026-10-27}</span>
+{ <span class="k">"numFound"</span>: <span class="n">4631</span>, <span class="k">"docs"</span>: [
+  { <span class="k">"b_bid_number"</span>: <span class="s">"GEM/2026/B/8014367"</span>, <span class="k">"b_total_quantity"</span>: <span class="n">1</span>, … },
+  { <span class="k">"b_bid_number"</span>: <span class="s">"GEM/2026/B/7659964"</span>, <span class="k">"b_total_quantity"</span>: <span class="n">4</span>, … },
+  <span class="c">… 10 bids per page</span> ] }</pre>
+        </div>
+
+        <!-- 4 sort fix -->
+        <div class="scene">
+          <div class="cols2">
+            <div class="card" style="display:flex;flex-direction:column;gap:8px">
+              <div class="rowlab">Sorted by END date (old way)</div>
+              <div class="list">
+                <div data-at="0">p1 · B/8094747 <span>9:00</span></div>
+                <div data-at="200">p1 · B/8094730 <span>9:00</span></div>
+                <div data-at="400">p2 · B/8091189 <span>9:00</span></div>
+                <div class="rep" data-at="600">p2 · B/8094747 <span>repeat</span></div>
+                <div data-at="800">p3 · B/8124130 <span>9:00</span></div>
+                <div class="rep" data-at="1000">p3 · B/8091189 <span>repeat</span></div>
+                <div class="gone" data-at="1200">B/7993168 <span>never shown</span></div>
+              </div>
+              <div data-at="1600">12 Nov: <span class="score bad">869</span> of 1,024 bids</div>
+            </div>
+            <div class="card" style="display:flex;flex-direction:column;gap:8px">
+              <div class="rowlab">Sorted by START date (now)</div>
+              <div class="list">
+                <div class="okk" data-at="1900">p1 · B/8155799 <span>16-10 3:49 PM</span></div>
+                <div class="okk" data-at="2050">p1 · B/8064519 <span>16-10 12:57 PM</span></div>
+                <div class="okk" data-at="2200">p2 · B/8014367 <span>22-10 12:02 PM</span></div>
+                <div class="okk" data-at="2350">p2 · B/8094747 <span>10-10 11:29 AM</span></div>
+                <div class="okk" data-at="2500">p3 · B/8091189 <span>10-10 2:15 PM</span></div>
+                <div class="okk" data-at="2650">p3 · B/7993168 <span>25-09 4:50 PM</span></div>
+                <div class="okk" data-at="2800">… every bid once</div>
+              </div>
+              <div data-at="3100">12 Nov: <span class="score good">1,024</span> of 1,024 bids</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 5 upsert -->
+        <div class="scene">
+          <div class="dbwrap" data-at="0">
+            <table class="dbt">
+              <thead><tr><th>bid_number</th><th>end date</th><th>status</th><th>what happened</th></tr></thead>
+              <tbody>
+                <tr data-at="500"><td>GEM/2026/B/8155799</td><td>30-11 14:00</td><td>active</td><td><span class="pill new">NEW → insert row</span></td></tr>
+                <tr data-at="1200"><td>GEM/2026/B/7659964</td><td><span class="strike">20-11</span> 30-11 13:00</td><td>active</td><td><span class="pill upd">CHANGED → update + history</span></td></tr>
+                <tr data-at="1900"><td>GEM/2026/B/8014367</td><td>30-11 12:00</td><td>active</td><td><span class="pill same">SAME → mark "seen"</span></td></tr>
+                <tr data-at="2600"><td>GEM/2026/B/8064519</td><td>30-11 13:00</td><td>active</td><td><span class="pill new">NEW → insert row</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="card" data-at="3300"><b>commit</b> → these rows are now safely on disk. The bid number is the key, so a bid can never be saved twice.</div>
+          <div class="card" data-at="3900">A new bid also gets a row in the <code>documents</code> table: its PDF link, status <span class="pill same">pending</span>.</div>
+        </div>
+
+        <!-- 6 to-do -->
+        <div class="scene">
+          <div class="card" style="display:flex;flex-direction:column;gap:8px">
+            <div class="rowlab">documents table → today's to-do list (closing soonest first)</div>
+            <div class="list">
+              <div data-at="0" class="okk">/showbidDocument/10048383 <span>ok · skip</span></div>
+              <div data-at="250" class="okk">/showbidDocument/10048380 <span>ok · skip</span></div>
+              <div data-at="500">/showbidDocument/10101772 <span>pending → download</span></div>
+              <div data-at="750">/showradocumentPdf/45920 <span>pending → download</span></div>
+              <div data-at="1000" class="okk">/showbidDocument/10030568 <span>ok · skip</span></div>
+              <div data-at="1250">/showbidDocument/9994817 <span>stale → download again</span></div>
+              <div data-at="1500" class="rep">/showbidDocument/10045878 <span>failed 1× → try again</span></div>
+            </div>
+          </div>
+          <div class="term" data-at="2000"><span class="ok">INFO</span>    9143 documents to download</div>
+        </div>
+
+        <!-- 7 workers -->
+        <div class="scene">
+          <div class="gate"><span>Speed gate · one request every 0.5 s</span><span class="light" id="w-light"></span></div>
+          <div class="lanes" id="lanes"></div>
+          <div class="counters">
+            <div class="counter"><div class="l">Downloaded</div><div class="v" id="w-done">0</div></div>
+            <div class="counter"><div class="l">Speed</div><div class="v">2.0 /s</div></div>
+            <div class="counter"><div class="l">Busy workers</div><div class="v" id="w-busy">0 / 6</div></div>
+          </div>
+        </div>
+
+        <!-- 8 retry -->
+        <div class="scene">
+          <div class="timeline">
+            <div class="tl" data-at="0"><span class="when">0 s</span><span class="pill web">try 1</span> GET /showbidDocument/10012484</div>
+            <div class="tl" data-at="900"><span class="when">0.8 s</span><span class="pill bad">HTTP 500</span> GeM had a problem</div>
+            <div class="tl" data-at="1700"><span class="when">wait</span>⏸ 5 seconds (other 5 workers keep downloading)</div>
+            <div class="tl" data-at="2700"><span class="when">5.8 s</span><span class="pill web">try 2</span> same request again</div>
+            <div class="tl" data-at="3600"><span class="when">7.0 s</span><span class="pill new">HTTP 200</span> 118 KB, starts with %PDF ✓</div>
+          </div>
+          <div class="card" data-at="4300">Still failing? Wait 10 s → try 3, wait 20 s → try 4. After that it is marked <span class="pill bad">failed</span> and tried again next run (up to 3 runs).</div>
+          <div class="term" data-at="1000"><span class="warn">WARNING</span> HTTP 500 for https://bidplus.gem.gov.in/showbidDocument/10012484 (attempt 1)</div>
+        </div>
+
+        <!-- 9 pdf lines -->
+        <div class="scene">
+          <div class="scene-paper">
+            <div class="paper" id="paper-lines">
+              <div class="ph">बिड विवरण/Bid Details</div>
+              <div class="r"><div class="c"><span class="hi">बिड बंद होने की तारीख/</span>Bid End Date/Time</div><div class="c">05-11-2026 15:00:00</div><span class="rowtag" data-at="1400">← row 1</span></div>
+              <div class="r"><div class="c"><span class="hi">मंत्रालय/</span>Ministry/State Name</div><div class="c">Ministry of Railways</div><span class="rowtag" data-at="1800">← row 2</span></div>
+              <div class="r"><div class="c"><span class="hi">कुल मात्रा/</span>Total Quantity</div><div class="c">250</div><span class="rowtag" data-at="2200">← row 3</span></div>
+              <div class="r"><div class="c"><span class="hi">ईएमडी राशि/</span>EMD Amount</div><div class="c">50000</div><span class="rowtag" data-at="2600">← row 4</span></div>
+            </div>
+          </div>
+<pre class="json" data-at="3000"><span class="c"># page.get_drawings() → short vertical lines</span>
+x=36  y 120→138   x=310 y 120→138   x=560 y 120→138   <span class="c">← same height = 1 row</span>
+x=36  y 138→156   x=310 y 138→156   x=560 y 138→156   <span class="c">← next row</span></pre>
+        </div>
+
+        <!-- 10 words into cells -->
+        <div class="scene">
+          <div class="scene-paper">
+            <div class="paper lines" id="paper-words">
+              <div class="ph">बिड विवरण/Bid Details</div>
+              <div class="r"><div class="c"><span class="hi">बिड बंद होने की तारीख/</span><span class="w">Bid</span> <span class="w">End</span> <span class="w">Date/Time</span></div><div class="c"><span class="w">05-11-2026</span> <span class="w">15:00:00</span></div></div>
+              <div class="r"><div class="c"><span class="hi">मंत्रालय/</span><span class="w">Ministry/State</span> <span class="w">Name</span></div><div class="c"><span class="w">Ministry</span> <span class="w">of</span> <span class="w">Railways</span></div></div>
+              <div class="r"><div class="c"><span class="hi">कुल मात्रा/</span><span class="w">Total</span> <span class="w">Quantity</span></div><div class="c"><span class="w">250</span></div></div>
+            </div>
+          </div>
+<pre class="json" data-at="2400"><span class="c"># page.get_text("words") → word + its box (x0, y0, x1, y1)</span>
+("05-11-2026", 318, 124, 372, 134)  <span class="c">→ inside cell 2 of row 1</span>
+<span class="c"># result for each row:</span>
+[<span class="s">"Bid End Date/Time"</span>, <span class="s">"05-11-2026 15:00:00"</span>]
+[<span class="s">"Ministry/State Name"</span>, <span class="s">"Ministry of Railways"</span>]</pre>
+        </div>
+
+        <!-- 11 rows -> structure -->
+        <div class="scene">
+          <div class="cols2">
+            <div class="list" style="font-size:0.74rem">
+              <div data-at="0"><b>"EMD Detail"</b> <span class="pill upd">heading</span></div>
+              <div data-at="600">Required | Yes <span class="pill web">2 cells</span></div>
+              <div data-at="1200">EMD Amount | 50000 <span class="pill web">2 cells</span></div>
+              <div data-at="1800"><b>"Consignees"</b> <span class="pill upd">heading</span></div>
+              <div data-at="2400">S.No | Address | Qty <span class="pill new">3+ cells</span></div>
+              <div data-at="3000">1 | Delhi 110001 | 250 <span class="pill new">3+ cells</span></div>
+              <div data-at="3600">Warranty 2 years from… <span class="pill same">paragraph</span></div>
+            </div>
+<pre class="json">{
+  <span class="k">"sections"</span>: {
+    <span data-at="300"><span class="k">"EMD Detail"</span>: {</span>
+      <span data-at="900"><span class="k">"Required"</span>: <span class="s">"Yes"</span>,</span>
+      <span data-at="1500"><span class="k">"EMD Amount"</span>: <span class="s">"50000"</span></span>
+    <span data-at="300">},</span>
+  },
+  <span class="k">"tables"</span>: [
+    <span data-at="2700">{ <span class="k">"section"</span>: <span class="s">"Consignees"</span>,
+      <span class="k">"headers"</span>: [<span class="s">"S.No"</span>,<span class="s">"Address"</span>,<span class="s">"Qty"</span>],</span>
+      <span data-at="3300"><span class="k">"rows"</span>: [[<span class="s">"1"</span>,<span class="s">"Delhi 110001"</span>,<span class="s">"250"</span>]] }</span>
+  ],
+  <span class="k">"texts"</span>: {
+    <span data-at="3900"><span class="k">"Terms"</span>: [<span class="s">"Warranty 2 years…"</span>]</span>
+  }
+}</pre>
+          </div>
+        </div>
+
+        <!-- 12 promote -->
+        <div class="scene">
+          <div class="conv">
+            <div class="cv" data-at="0"><span class="lab">end_at · date and time, as IST</span><span class="from">"05-11-2026 15:00:00"</span><span class="ar">→</span><span class="to">2026-11-05T15:00:00+05:30</span></div>
+            <div class="cv" data-at="800"><span class="lab">emd_amount_inr · a real number</span><span class="from">"50000"</span><span class="ar">→</span><span class="to">50000</span></div>
+            <div class="cv" data-at="1600"><span class="lab">emd_required · yes/no as 1/0</span><span class="from">"Yes"</span><span class="ar">→</span><span class="to">1</span></div>
+            <div class="cv" data-at="2400"><span class="lab">total_quantity</span><span class="from">"250"</span><span class="ar">→</span><span class="to">250</span></div>
+            <div class="cv" data-at="3200"><span class="lab">consignee officer names</span><span class="from">"Mr. R. Kumar"</span><span class="ar">→</span><span class="to">"" (removed)</span></div>
+          </div>
+          <div class="card" data-at="4000">Saved into the <code>documents</code> table → status <span class="pill new">ok</span>. The PDF file goes to <code>data\pdfs\</code> (written as .part first, then renamed, so a half file never exists).</div>
+        </div>
+
+        <!-- 13 corrigenda -->
+        <div class="scene">
+          <div class="card" data-at="0" style="display:flex;flex-direction:column;gap:6px">
+            <div><b>GEM/2026/B/7659964</b> · Samsung Galaxy S26 Ultra · qty 4</div>
+            <div class="hint">POST /bidding/bid/viewCorrigendum/… (same as the "View Corrigendum" button)</div>
+          </div>
+          <div class="card" data-at="1000" style="display:flex;flex-direction:column;gap:6px">
+            <div class="rowlab">GeM answers</div>
+            <div>Corrigendum 1 · modified 21-10-2026 · <span class="pill upd">extension</span></div>
+            <div>New end date: <b>30-11-2026 1:00 PM</b> · corrigendum PDF link</div>
+          </div>
+          <div class="card" data-at="2200">End date in database: <span class="strike">20-11-2026 1:00 PM</span> → <b>30-11-2026 1:00 PM</b> &nbsp;<span class="pill upd">history saved</span></div>
+          <div class="card" data-at="3000">Corrigendum PDF → added to <code>documents</code> as pending → downloaded and read in the next PDF step.</div>
+          <div class="term" data-at="600"><span class="ok">INFO</span>    5088 bids to check for corrigenda (2088 visibly changed, 3000 from the budget of 3000)</div>
+        </div>
+
+        <!-- 14 export -->
+        <div class="scene">
+          <div class="tree">
+            <div data-at="0">data\exports\<b>structured_20261025_220215</b>\</div>
+            <div data-at="500">├─ bids\ <span class="dim">(<span id="x-count">0</span> files)</span></div>
+            <div data-at="900">│   ├─ GEM_2025_B_5843766.json</div>
+            <div data-at="1100">│   ├─ GEM_2026_B_7917536.json</div>
+            <div data-at="1300">│   └─ GEM_2026_R_757451.json <span class="dim">…</span></div>
+            <div data-at="1800">├─ bids.jsonl <span class="dim">(all bids, one per line)</span></div>
+            <div data-at="2200">├─ pdf_fields_long.csv <span class="dim">(2,568,788 label/values)</span></div>
+            <div data-at="2600">├─ pdf_tables_long.csv <span class="dim">(2,052,205 cells)</span></div>
+            <div data-at="3000">├─ pdf_text_long.csv <span class="dim">(3,061,942 paragraphs)</span></div>
+            <div data-at="3400">└─ attachments.csv <span class="dim">(119,643 links)</span></div>
+          </div>
+          <div class="term" data-at="3900">Done. Results: C:\Users\amits\Desktop\bidding\data\exports\structured_20261025_220215\bids.jsonl</div>
+        </div>
+
+        <!-- 15 resume -->
+        <div class="scene">
+          <div class="card" style="display:flex;flex-direction:column;gap:8px">
+            <div class="rowlab">Run 1 (stopped)</div>
+            <div class="chips">
+              <span class="chip ok" data-at="0">26 Oct ✓</span><span class="chip ok" data-at="250">27 Oct ✓</span><span class="chip ok" data-at="500">28 Oct ✓</span><span class="chip ok" data-at="750">29 Oct ✓</span><span class="chip stop" data-at="1100">30 Oct ✗ Ctrl+C</span>
+            </div>
+          </div>
+          <div class="card" style="display:flex;flex-direction:column;gap:8px">
+            <div class="rowlab">Run 2 (within 12 hours)</div>
+            <div class="chips">
+              <span class="chip skip" data-at="1800">26 Oct skip</span><span class="chip skip" data-at="1950">27 Oct skip</span><span class="chip skip" data-at="2100">28 Oct skip</span><span class="chip skip" data-at="2250">29 Oct skip</span><span class="chip now" data-at="2600">30 Oct reading…</span><span class="chip" data-at="3000">31 Oct …</span>
+            </div>
+          </div>
+          <div class="card" data-at="3500">PDFs work the same way: status <span class="pill new">ok</span> = never downloaded again. Run the next day and the listing reads everything fresh (to catch new bids), but only new PDFs are fetched.</div>
+        </div>
+
+      </div>
+    </div>
+    <div class="controls">
+      <button class="btn" id="prev" type="button" aria-label="Previous step">◀ Back</button>
+      <button class="btn primary" id="play" type="button">▶ Play</button>
+      <button class="btn" id="next" type="button" aria-label="Next step">Next ▶</button>
+      <div class="dots" id="dots" role="tablist" aria-label="Steps"></div>
+      <span class="hint">← → keys work too</span>
+    </div>
+  </div>
+</section>
+
+<div class="narrow">
+<nav class="toc" aria-label="Sections">
+  <a href="#big">1. Big picture</a>
+  <a href="#download">2. Automatic download</a>
+  <a href="#loops">3. Loops</a>
+  <a href="#pdf">4. PyMuPDF reading</a>
+  <a href="#save">5. Saving many bids</a>
+  <a href="#export">6. Final files</a>
+</nav>
+
+<!-- 1 BIG PICTURE -->
+<section id="big">
+  <div class="eyebrow">Part 1</div>
+  <h2>The big picture: one command, six steps</h2>
+  <p>You type one command. The program then runs these steps in this order, every time. The order is written in <code>gem_bids/__main__.py</code>.</p>
+  <div class="flow">
+    <div class="node start"><div class="t">python -m gem_bids run</div><div class="d">You start it in the terminal</div></div>
+    <div class="arrow"></div>
+    <div class="node"><div class="t">Load settings</div><div class="d">Reads <code>.env</code>: speed, workers, timeout, data folder</div><div class="f">config.py</div></div>
+    <div class="arrow"></div>
+    <div class="step"><div class="num">1</div><div class="node web"><div class="t">Listing: find all open bids</div><div class="d">Asks GeM for the bid list, 10 bids per page, one end date at a time. Saves number, title, end date, ministry.</div><div class="f">pipeline.sync_listing → client.list_bids</div></div></div>
+    <div class="arrow"></div>
+    <div class="step"><div class="num">2</div><div class="node pdf"><div class="t">PDFs: download and read each bid document</div><div class="d">Only PDFs not downloaded yet. PyMuPDF pulls out every field and table.</div><div class="f">pipeline.sync_documents → client.download_pdf → pdf_parser.parse_pdf</div></div></div>
+    <div class="arrow"></div>
+    <div class="step"><div class="num">3</div><div class="node web"><div class="t">Corrigenda: check for change notices</div><div class="d">Was the bid extended or changed? Updates the end date if needed.</div><div class="f">pipeline.sync_corrigenda → client.corrigendum_html</div></div></div>
+    <div class="arrow"></div>
+    <div class="step"><div class="num">4</div><div class="node pdf"><div class="t">PDFs again: corrigendum documents</div><div class="d">The change-notice PDFs found in step 3.</div><div class="f">pipeline.sync_documents</div></div></div>
+    <div class="arrow"></div>
+    <div class="step skip"><div class="num">5</div><div class="node"><div class="t">Attachments (switched off)</div><div class="d">Downloads ATC / BOQ / spec files linked inside PDFs. The links are always saved; the files only if <code>GEM_DOWNLOAD_ATTACHMENTS=true</code>.</div></div></div>
+    <div class="arrow"></div>
+    <div class="step"><div class="num">6</div><div class="node db"><div class="t">Export: write the result files</div><div class="d">Everything from the database → JSON + CSV in <code>data\exports\structured_…</code></div><div class="f">pipeline.export_structured</div></div></div>
+    <div class="arrow"></div>
+    <div class="node end"><div class="t">Done</div><div class="d">Terminal prints "Done. Results: …\bids.jsonl"</div></div>
+  </div>
+  <div class="callout db"><strong>Every step reads from and writes to the same database file</strong>, <code>data\bids.db</code>. That is how step 2 knows which bids step 1 found, and how a stopped run can continue later.</div>
+</section>
+
+<hr>
+
+<!-- 2 DOWNLOAD -->
+<section id="download">
+  <div class="eyebrow">Part 2</div>
+  <h2>How it downloads automatically from the website</h2>
+  <p>The program does what your browser does on the GeM "All Bids" page, but in code, with the <strong>requests</strong> library. No login and no CAPTCHA. The code is in <code>gem_bids/client.py</code>.</p>
+  <div class="flow">
+    <div class="node web"><div class="t">a) Open the All Bids page</div><div class="d"><code>GET /all-bids</code> → the web page, with a hidden security code (CSRF token) inside.</div><div class="f">client.refresh_session</div></div>
+    <div class="arrow"></div>
+    <div class="node"><div class="t">b) Copy the token out of the page</div><div class="d">A text pattern (regex) finds <code>csrf_bd_gem_nk</code> and keeps its value.</div></div>
+    <div class="arrow"></div>
+    <div class="node web"><div class="t">c) Ask for the bid list</div><div class="d"><code>POST /all-bids-data</code> with page number, end-date filter, sort order and the token → JSON with 10 bids and the total.</div><div class="f">client.list_bids</div></div>
+    <div class="arrow"></div>
+    <div class="node web"><div class="t">d) Download each PDF</div><div class="d"><code>GET /showbidDocument/{id}</code> or <code>/showradocumentPdf/{id}</code> → PDF bytes. It checks the file really starts with <code>%PDF</code>.</div><div class="f">client.download_pdf</div></div>
+    <div class="arrow"></div>
+    <div class="node web"><div class="t">e) Ask for corrigenda</div><div class="d"><code>POST /bidding/bid/viewCorrigendum/{bid_id}</code> → a small piece of HTML, or "0" if there is none.</div><div class="f">client.corrigendum_html → corrigendum.parse_corrigenda</div></div>
+  </div>
+  <h3>What happens when GeM or your internet fails</h3>
+  <div class="flow">
+    <div class="node web"><div class="t">Send one request</div><div class="d">Wait at most 30 seconds for an answer</div></div>
+    <div class="arrow"></div>
+    <div class="decision">Did it work?</div>
+    <div class="row2" style="margin-top:10px">
+      <div class="flow"><div class="branch">YES (HTTP 200)</div><div class="node db"><div class="t">Use the answer</div><div class="d">Save it, go to the next item</div></div></div>
+      <div class="flow"><div class="branch">NO (HTTP 500, timeout, no internet)</div><div class="node"><div class="t">Wait, then try again</div><div class="d">5 s → try 2 · 10 s → try 3 · 20 s → try 4</div></div><div class="arrow"></div><div class="node"><div class="t">Still failing?</div><div class="d">Mark "failed", move on. Next run tries again (up to 3 runs).</div></div></div>
+    </div>
+  </div>
+</section>
+
+<hr>
+
+<!-- 3 LOOPS -->
+<section id="loops">
+  <div class="eyebrow">Part 3</div>
+  <h2>The loops: how it goes through 45,000+ bids</h2>
+  <p>GeM gives only 10 bids at a time, so the listing uses <strong>loops inside loops</strong>. Each dashed box means "repeat everything inside me".</p>
+  <div class="loop">
+    <div class="lt">LOOP 1 · for each end date: today → 365 days ahead</div>
+    <div class="flow">
+      <div class="decision">Was this day fully read in the last 12 hours?</div>
+      <div class="branch">YES → skip the day (resume) · NO → read it ↓</div>
+      <div class="loop">
+        <div class="lt">LOOP 2 · sort order: start date newest first, then (only if needed) oldest first</div>
+        <div class="flow">
+          <div class="loop">
+            <div class="lt">LOOP 3 · for each page: 1, 2, 3 …</div>
+            <div class="flow">
+              <div class="node web"><div class="t">Ask GeM for this page</div><div class="d">Bids ending on this day, 10 per page</div></div>
+              <div class="arrow"></div>
+              <div class="loop">
+                <div class="lt">LOOP 4 · for each of the 10 bids</div>
+                <div class="row3">
+                  <div class="node"><div class="t">Check it</div><div class="d">Valid number like <code>GEM/2026/B/…</code>? Dates → IST.</div><div class="f">normalize.py</div></div>
+                  <div class="node"><div class="t">Seen already?</div><div class="d">Seen earlier in this run → skip.</div></div>
+                  <div class="node db"><div class="t">Save it</div><div class="d">New → insert. Changed → update.</div><div class="f">db.upsert_bid</div></div>
+                </div>
+              </div>
+              <div class="arrow"></div>
+              <div class="node db"><div class="t">Commit</div><div class="d">These 10 bids are now on disk</div></div>
+            </div>
+          </div>
+          <div class="arrow"></div>
+          <div class="decision">Got as many different bids as GeM said for this day?</div>
+          <div class="branch">YES → day finished · NO → read the day again in the other order</div>
+        </div>
+      </div>
+      <div class="arrow"></div>
+      <div class="node db"><div class="t">Mark the day complete</div><div class="d">"2026-11-12 done at 22:29, 1024 bids" → <code>listing_days</code> table</div></div>
+    </div>
+  </div>
+  <div class="callout"><strong>Why sort by start date?</strong> On a busy day thousands of bids end at the same minute. Sorted by end date, GeM shuffles those ties between pages, so some bids repeat and others never appear (12 Nov: 869 of 1,024). Start times are almost always different, so every bid shows up exactly once (1,024 of 1,024).</div>
+</section>
+
+<hr>
+
+<!-- 4 PDF -->
+<section id="pdf">
+  <div class="eyebrow">Part 4</div>
+  <h2>How PyMuPDF turns a PDF into structured data</h2>
+  <p>A GeM bid PDF is mostly tables: label on the left, value on the right. PyMuPDF tells us <strong>where every word is</strong> and <strong>where every line is drawn</strong>. The code is in <code>gem_bids/pdf_parser.py</code>.</p>
+  <div class="flow">
+    <div class="node pdf"><div class="t">a) Open from memory</div><div class="d"><code>pymupdf.open(stream=data, filetype="pdf")</code></div></div>
+    <div class="arrow"></div>
+    <div class="loop">
+      <div class="lt">LOOP · for each page of the PDF</div>
+      <div class="flow">
+        <div class="row2">
+          <div class="node pdf"><div class="t">b) Drawn lines</div><div class="d"><code>page.get_drawings()</code> → keep short vertical lines (cell borders)</div></div>
+          <div class="node pdf"><div class="t">c) Words + positions</div><div class="d"><code>page.get_text("words")</code> → each word with its box; bold from <code>get_text("dict")</code></div></div>
+        </div>
+        <div class="arrow"></div>
+        <div class="node pdf"><div class="t">d) Rebuild the rows</div><div class="d">Lines at the same height = one row. Gaps between lines = cells. Each word → the cell it sits in.</div><div class="f">_page_rows</div></div>
+        <div class="arrow"></div>
+        <div class="node pdf"><div class="t">e) Text outside tables</div><div class="d">Short + bold = heading. Longer = paragraph.</div></div>
+      </div>
+    </div>
+    <div class="arrow"></div>
+    <div class="decision">What kind of row is it?</div>
+    <div class="row2" style="margin-top:10px">
+      <div class="node"><div class="t">Heading</div><div class="d">Start a new section: "Bid Details", "EMD Detail"…</div></div>
+      <div class="node"><div class="t">2 cells</div><div class="d">English label only → <code>section → label: value</code></div></div>
+      <div class="node"><div class="t">3+ cells</div><div class="d">Grid table: consignees, delivery places, specs</div></div>
+      <div class="node"><div class="t">Paragraph</div><div class="d">Added to <code>texts</code> under the current heading</div></div>
+    </div>
+    <div class="arrow" style="margin-top:12px"></div>
+    <div class="node pdf"><div class="t">f) Clean up and pick key fields</div><div class="d">Remove officer names. Fill fixed columns (end date, EMD, quantity, buyer email…) with real dates and numbers.</div><div class="f">_promote · map_columns · schema.py</div></div>
+  </div>
+  <div class="callout pdf"><strong>Why not PyMuPDF's built-in table finder?</strong> About 3 seconds per page. Reading the drawn borders directly takes about 0.1 s per document (about 0.3 s per PDF on your PC in total). For 45,000 PDFs that is hours instead of days.</div>
+</section>
+
+<hr>
+
+<!-- 5 SAVE -->
+<section id="save">
+  <div class="eyebrow">Part 5</div>
+  <h2>How many bids are saved: the database</h2>
+  <p>Everything goes into one <strong>SQLite</strong> file, <code>data\bids.db</code>: a set of tables, like sheets in Excel. The code is in <code>gem_bids/db.py</code> and <code>gem_bids/schema.py</code>.</p>
+  <div class="scroll">
+    <table class="t">
+      <thead><tr><th>Table</th><th>One row means</th><th>Filled by</th></tr></thead>
+      <tbody>
+        <tr><td>bids</td><td>One bid or RA: number, title, end date, status</td><td>Listing</td></tr>
+        <tr><td>documents</td><td>One PDF: link, status (pending / ok / failed / stale), file, parsed content</td><td>PDF steps</td></tr>
+        <tr><td>corrigenda</td><td>One change notice: date, what changed, new end date</td><td>Corrigenda</td></tr>
+        <tr><td>bid_changes</td><td>History: "end date changed from X to Y"</td><td>Listing, Corrigenda</td></tr>
+        <tr><td>listing_days</td><td>"This end date was fully read at this time" (for resume)</td><td>Listing</td></tr>
+        <tr><td>sync_runs</td><td>One run of a step: start, finish, counts, status</td><td>Every step</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="callout db"><strong>The bid number is the key.</strong> Running the program many times never creates duplicates. The same bid is updated. (Checked: 44,286 files, 0 duplicates.)</div>
+</section>
+
+<hr>
+
+<!-- 6 EXPORT -->
+<section id="export">
+  <div class="eyebrow">Part 6</div>
+  <h2>The final files you open</h2>
+  <p>The last step writes a new folder <code>data\exports\structured_&lt;date_time&gt;\</code> with every open bid. Always use the newest folder.</p>
+  <div class="scroll">
+    <table class="t">
+      <thead><tr><th>File</th><th>What is inside</th></tr></thead>
+      <tbody>
+        <tr><td>bids\GEM_2026_B_….json</td><td>One file per bid: <code>listing</code>, <code>document</code> (its PDF, read by PyMuPDF), <code>parent_bid_document</code> (for an RA), <code>corrigenda</code></td></tr>
+        <tr><td>bids.jsonl</td><td>The same records, all bids in one file, one line per bid</td></tr>
+        <tr><td>pdf_fields_long.csv</td><td>Every label/value from every PDF, one row each</td></tr>
+        <tr><td>pdf_tables_long.csv</td><td>Every table cell: consignees, delivery places, schedules</td></tr>
+        <tr><td>pdf_text_long.csv</td><td>Every paragraph: terms and conditions, notes</td></tr>
+        <tr><td>attachments.csv</td><td>Every file linked inside a PDF (ATC, spec, BOQ) with its link and status</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+</div>
+
+</div>
+
+<script>
+(function () {
+  const STEPS = [
+    { s: ["cmd"], t: "You start the program",
+      say: "You type one command. Python runs <code>gem_bids/__main__.py</code>, which first reads your settings from the <code>.env</code> file: how fast to go, how many workers, and where to save.",
+      code: "__main__.main → config.load_settings", term: "python -m gem_bids run" },
+    { s: ["web"], t: "Open the GeM website like a browser",
+      say: "It asks GeM for the public All Bids page, just like Chrome does. Hidden inside is a security code (CSRF token). GeM only answers the next questions if this code is sent back.",
+      code: "client.refresh_session", term: "INFO new GeM session, csrf token acquired" },
+    { s: ["web", "list"], t: "Ask for the bid list, 10 at a time",
+      say: "GeM never sends all bids at once. So the program loops: for each end date (today up to 1 year ahead) it asks for page 1, page 2, page 3… Each answer is JSON with 10 bids.",
+      code: "pipeline.sync_listing → client.list_bids", term: "Listing : 27%| 12340/45536 [end date 2026-10-27]" },
+    { s: ["list"], t: "Make sure no bid is skipped",
+      say: "On busy days thousands of bids end at the same minute. Sorted by end date, GeM shuffles them between pages: some repeat, some never appear. So each day is sorted by start date, and read again in reverse if it still comes up short.",
+      code: "pipeline.DAY_SORTS", term: "" },
+    { s: ["db"], t: "Save each bid in the database",
+      say: "Each bid is looked up in <code>data\\bids.db</code> by its bid number. New → add a row. Changed → update it and keep the history. Same → just mark it as seen. After every page it saves to disk.",
+      code: "db.upsert_bid → con.commit()", term: "listing run 59: … new=5636 updated=1495" },
+    { s: ["db", "work"], t: "Make the PDF to-do list",
+      say: "Now the database knows every open bid. It lists the PDFs that are still pending, changed (stale) or failed, with bids closing soonest first. PDFs already downloaded are skipped.",
+      code: "db.pending_documents", term: "INFO 9143 documents to download" },
+    { s: ["work", "web"], t: "Download with 6 workers and one speed gate",
+      say: "6 workers download at the same time, but every request passes one shared speed gate that lets one through every half second (2 per second). GeM is never flooded, and one slow PDF does not stop the others.",
+      code: "pipeline._fetch_parallel · client.RateLimiter", term: "PDFs : 34%| 3108/9143 [2.00pdf/s]" },
+    { s: ["work"], t: "When GeM or the internet fails",
+      say: "If GeM answers with an error or the internet drops, only that worker waits and tries again: after 5, 10 and 20 seconds. After 4 failed tries it is marked failed and retried in the next run.",
+      code: "client._request", term: "WARNING HTTP 500 for …/showbidDocument/10012484 (attempt 1)" },
+    { s: ["pdf"], t: "PyMuPDF finds the table lines",
+      say: "The PDF is opened straight from memory. For each page, <code>get_drawings()</code> lists every line drawn on it. The short vertical lines are cell borders, and lines at the same height make one table row.",
+      code: "pdf_parser._page_rows · page.get_drawings()", term: "" },
+    { s: ["pdf"], t: "Words go into cells",
+      say: "<code>get_text(\"words\")</code> gives every word with its position. Each word goes into the cell whose box it sits in. The Hindi half of each label is dropped and the English half is kept.",
+      code: "page.get_text(\"words\") · english_label", term: "" },
+    { s: ["pdf"], t: "Rows become structured data",
+      say: "A bold heading starts a new section. A row with 2 cells becomes label: value. A row with 3 or more cells is a table (consignees, specs). Long text is a paragraph (terms). All of it is collected as sections, tables and texts.",
+      code: "pdf_parser.parse_pdf", term: "" },
+    { s: ["pdf", "db"], t: "Pick the key fields and clean them",
+      say: "From those sections, a fixed list of important columns is filled: end date, EMD, quantity, ministry, buyer email and more. Dates become real IST dates and amounts become numbers. Officer names are removed.",
+      code: "pdf_parser._promote · schema.py · db.save_parse", term: "documents run 60: partial | downloaded=9142 failed=1" },
+    { s: ["corr", "web", "db"], t: "Check for changes (corrigenda)",
+      say: "For changed and new bids, the program presses \"View Corrigendum\" in code. If GeM shows an extension, the end date in the database is updated. Any change-notice PDF is queued and read in the next PDF step.",
+      code: "pipeline.sync_corrigenda → corrigendum.parse_corrigenda", term: "corrigenda run 61: success | checked=5088" },
+    { s: ["export", "db"], t: "Write the final files",
+      say: "Everything in the database is written to a new folder: one JSON file per bid (named after the bid number), plus bids.jsonl and CSV files for Excel.",
+      code: "pipeline.export_structured", term: "structured export: 44286 bids → …structured_20261025_220215" },
+    { s: ["db"], t: "Stop any time, continue later",
+      say: "Every page and every PDF is saved right away. If you press Ctrl+C or the internet drops, the next run skips days read in the last 12 hours and PDFs already downloaded, and carries on.",
+      code: "db.completed_days · documents.download_status", term: "resumed: 4 days (… bids) were already read in the last 12 h and were skipped" }
+  ];
+  const DUR = 9000;
+  const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const scenes = Array.from(document.querySelectorAll("#scenes .scene"));
+  const stages = Array.from(document.querySelectorAll("#strip .stage"));
+  const dotsEl = document.getElementById("dots");
+  const playBtn = document.getElementById("play");
+  const timerBar = document.getElementById("timer");
+  let cur = 0, playing = false, timers = [], intervals = [], startAt = 0, raf = 0;
+
+  STEPS.forEach((st, i) => {
+    const b = document.createElement("button");
+    b.className = "dot"; b.type = "button"; b.setAttribute("aria-label", "Step " + (i + 1) + ": " + st.t);
+    b.addEventListener("click", () => { go(i, true); });
+    dotsEl.appendChild(b);
+  });
+  const dots = Array.from(dotsEl.children);
+
+  function later(fn, ms) { timers.push(setTimeout(fn, ms)); }
+  function every(fn, ms) { intervals.push(setInterval(fn, ms)); }
+  function clearAll() { timers.forEach(clearTimeout); intervals.forEach(clearInterval); timers = []; intervals = []; }
+  const fmt = n => Math.round(n).toLocaleString("en-US");
+
+  function reveal(sc, animate) {
+    sc.querySelectorAll("[data-at]").forEach(el => {
+      el.classList.remove("on");
+      if (!animate) { el.classList.add("on"); return; }
+      later(() => el.classList.add("on"), 60 + Number(el.dataset.at));
+    });
+  }
+
+  const special = {
+    2(sc, animate) { // listing counters
+      const day = document.getElementById("c-day"), page = document.getElementById("c-page"),
+            bids = document.getElementById("c-bids"), bar = document.getElementById("c-bar");
+      const days = ["2026-10-26", "2026-10-27", "2026-10-28", "2026-10-29"];
+      if (!animate) { day.textContent = "2026-10-27"; page.textContent = "37"; bids.textContent = "12,340"; bar.style.width = "27%"; return; }
+      let p = 1, d = 0, n = 0;
+      day.textContent = days[0]; page.textContent = "1"; bids.textContent = "0"; bar.style.width = "0%";
+      every(() => {
+        p += 1; n = Math.min(45536, n + 48);
+        if (p > 24) { p = 1; d = Math.min(d + 1, days.length - 1); }
+        day.textContent = days[d]; page.textContent = String(p); bids.textContent = fmt(n);
+        bar.style.width = (n / 45536 * 100).toFixed(1) + "%";
+      }, 110);
+    },
+    6(sc, animate) { // workers
+      const lanesEl = document.getElementById("lanes"), light = document.getElementById("w-light"),
+            doneEl = document.getElementById("w-done"), busyEl = document.getElementById("w-busy");
+      lanesEl.innerHTML = "";
+      const lanes = [];
+      for (let i = 0; i < 6; i++) {
+        const l = document.createElement("div"); l.className = "lane";
+        l.innerHTML = '<span class="nm">Worker ' + (i + 1) + '</span><span class="track"><i></i></span><span class="st">idle</span>';
+        lanesEl.appendChild(l);
+        lanes.push({ el: l, bar: l.querySelector("i"), st: l.querySelector(".st"), busy: false });
+      }
+      let done = 0, nextId = 10101772;
+      if (!animate) {
+        lanes.forEach((ln, i) => { ln.bar.style.width = (20 + i * 13) + "%"; ln.st.textContent = "PDF " + (nextId + i); });
+        doneEl.textContent = "3,108"; busyEl.textContent = "6 / 6"; return;
+      }
+      doneEl.textContent = "0"; busyEl.textContent = "0 / 6";
+      const updBusy = () => { busyEl.textContent = lanes.filter(l => l.busy).length + " / 6"; };
+      every(() => {
+        const free = lanes.find(l => !l.busy);
+        light.classList.add("go"); later(() => light.classList.remove("go"), 160);
+        if (!free) return;
+        free.busy = true; updBusy();
+        const id = nextId++, dur = 1100 + Math.random() * 2200, t0 = performance.now();
+        free.st.className = "st"; free.st.textContent = "PDF " + id;
+        const tick = setInterval(() => {
+          const f = Math.min(1, (performance.now() - t0) / dur);
+          free.bar.style.width = (f * 100) + "%";
+          if (f >= 1) {
+            clearInterval(tick);
+            free.st.className = "st ok"; free.st.textContent = "✓ " + id;
+            done += 1; doneEl.textContent = fmt(done);
+            later(() => { free.busy = false; free.bar.style.width = "0"; updBusy(); }, 250);
+          }
+        }, 60);
+        intervals.push(tick);
+      }, 500);
+    },
+    8(sc) { const p = document.getElementById("paper-lines"); p.classList.remove("lines"); later(() => p.classList.add("lines"), reduce ? 0 : 500); },
+    9(sc, animate) {
+      const p = document.getElementById("paper-words");
+      p.classList.remove("words", "dropped");
+      if (!animate) { p.classList.add("words", "dropped"); return; }
+      later(() => p.classList.add("words"), 600);
+      later(() => p.classList.add("dropped"), 1700);
+    },
+    13(sc, animate) {
+      const el = document.getElementById("x-count"), target = 44286;
+      if (!animate) { el.textContent = fmt(target); return; }
+      const t0 = performance.now();
+      el.textContent = "0";
+      every(() => {
+        const f = Math.min(1, (performance.now() - t0) / 2600);
+        el.textContent = fmt(target * (1 - Math.pow(1 - f, 3)));
+      }, 50);
+    }
+  };
+
+  function render(i, animate) {
+    clearAll();
+    const st = STEPS[i];
+    document.getElementById("stepno").textContent = "STEP " + (i + 1) + " OF " + STEPS.length;
+    document.getElementById("stitle").textContent = st.t;
+    document.getElementById("ssay").innerHTML = st.say;
+    document.getElementById("scode").textContent = st.code;
+    document.getElementById("sterm").textContent = st.term;
+    document.getElementById("stermrow").hidden = !st.term;
+    stages.forEach(s => s.classList.toggle("on", st.s.includes(s.dataset.s)));
+    scenes.forEach((sc, k) => sc.classList.toggle("cur", k === i));
+    dots.forEach((d, k) => { d.classList.toggle("cur", k === i); d.classList.toggle("done", k < i); d.setAttribute("aria-selected", k === i ? "true" : "false"); });
+    const anim = animate && !reduce;
+    reveal(scenes[i], anim);
+    if (special[i]) special[i](scenes[i], anim);
+    const active = stages.find(s => s.classList.contains("on"));
+    if (active && animate) {
+      const wrap = active.closest(".strip-wrap");
+      const left = active.offsetLeft - wrap.clientWidth / 2 + active.clientWidth / 2;
+      wrap.scrollTo({ left: Math.max(0, left), behavior: reduce ? "auto" : "smooth" });
+    }
+  }
+
+  function go(i) {
+    cur = (i + STEPS.length) % STEPS.length;
+    render(cur, true);
+    startAt = performance.now();
+  }
+
+  function loop(now) {
+    if (playing) {
+      const f = Math.min(1, (now - startAt) / DUR);
+      timerBar.style.width = (f * 100) + "%";
+      if (f >= 1) {
+        if (cur === STEPS.length - 1) { setPlaying(false); timerBar.style.width = "100%"; }
+        else go(cur + 1);
+      }
+    }
+    raf = requestAnimationFrame(loop);
+  }
+
+  function setPlaying(on) {
+    playing = on;
+    playBtn.textContent = on ? "❚❚ Pause" : "▶ Play";
+    if (on) {
+      if (cur === STEPS.length - 1 && timerBar.style.width === "100%") { go(0); }
+      else { render(cur, true); }
+      startAt = performance.now();
+    } else {
+      timerBar.style.width = "0";
+    }
+  }
+
+  playBtn.addEventListener("click", () => setPlaying(!playing));
+  document.getElementById("next").addEventListener("click", () => go(cur + 1, true));
+  document.getElementById("prev").addEventListener("click", () => go(cur - 1, true));
+  document.addEventListener("keydown", e => {
+    if (e.target.closest("input, textarea")) return;
+    if (e.key === "ArrowRight") { go(cur + 1, true); }
+    else if (e.key === "ArrowLeft") { go(cur - 1, true); }
+    else if (e.key === " " && e.target === document.body) { e.preventDefault(); setPlaying(!playing); }
+  });
+
+  render(0, false);
+  raf = requestAnimationFrame(loop);
+})();
+</script>
+
+</html>

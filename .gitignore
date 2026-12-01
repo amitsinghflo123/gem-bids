@@ -1,0 +1,20 @@
+# secrets / settings
+.env
+
+# data (22 GB, rebuilt by the code)
+data/
+
+# python junk
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# large zips and data outputs
+GeM-chat-handoff/
+GeM-*.txt
+GeM-*.csv
+*.zip
+
+# separate project (has its own git)
+sites/

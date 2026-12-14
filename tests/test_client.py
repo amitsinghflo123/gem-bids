@@ -1,8 +1,11 @@
 """Client behaviour with fake GeM replies (no network)."""
 
-import pytest
+import http.client
 
-from gem_bids.client import GemClient, GemError
+import pytest
+import requests
+
+from gem_bids.client import DROP_PAUSE, DROP_RETRIES, GemClient, GemError
 from gem_bids.config import Settings
 
 
@@ -77,3 +80,82 @@ def test_pdf_must_be_a_pdf(client, monkeypatch):
         client.download_pdf("/showbidDocument/1")
     queue(client, monkeypatch, FakeResponse(200, content=b"%PDF-1.4 ..."))
     assert client.download_pdf("/showbidDocument/1").startswith(b"%PDF")
+
+
+# ---------------------------------------------------------------- speed rules
+def dropped():
+    """What requests raises when GeM closes the connection without answering."""
+    return requests.ConnectionError(
+        ("Connection aborted.", http.client.RemoteDisconnected("Remote end closed connection without response")))
+
+
+def answer_with(client, monkeypatch, *outcomes):
+    """GeM 'answers' each try with the next outcome: an exception is raised, a response returned.
+    Returns (outcomes left, pauses slept)."""
+    outcomes = list(outcomes)
+    pauses = []
+
+    def fake_request(*a, **k):
+        o = outcomes.pop(0)
+        if isinstance(o, Exception):
+            raise o
+        return o
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+    # no real waits; keep only retry pauses, not the rate limiter's ~1 ms spacing
+    monkeypatch.setattr("gem_bids.client.time.sleep", lambda s: pauses.append(s) if s >= 0.5 else None)
+    return outcomes, pauses
+
+
+URL = "https://bidplus.gem.gov.in/all-bids"
+
+
+def test_dropped_connection_is_retried_quickly_without_slowing_down(client, monkeypatch):
+    start = client.limiter.rate
+    left, pauses = answer_with(client, monkeypatch, dropped(), FakeResponse(200, text="ok"))
+    assert client._request("GET", URL).status_code == 200
+    assert client.limiter.rate == start and not left
+    assert pauses == [DROP_PAUSE] and client.drops == 1
+
+
+def test_many_drops_are_survived(client, monkeypatch):
+    # GeM drops ~40% of script requests: even 14 drops in a row must not lose the page
+    _, pauses = answer_with(client, monkeypatch, *[dropped()] * (DROP_RETRIES - 1), FakeResponse(200, text="ok"))
+    assert client._request("GET", URL).status_code == 200
+    assert pauses == [DROP_PAUSE] * (DROP_RETRIES - 1)
+
+
+def test_drops_do_not_use_up_the_error_budget(client, monkeypatch):
+    # max_retries=2 in the fixture: one server error + drops must still succeed
+    left, _ = answer_with(client, monkeypatch, dropped(), FakeResponse(503), dropped(), dropped(),
+                          FakeResponse(200, text="ok"))
+    assert client._request("GET", URL).status_code == 200 and not left
+
+
+def test_server_error_still_slows_down(client, monkeypatch):
+    start = client.limiter.rate
+    _, pauses = answer_with(client, monkeypatch, FakeResponse(503), FakeResponse(200, text="ok"))
+    client._request("GET", URL)
+    assert client.limiter.rate == start / 2 and pauses == [5]
+
+
+def test_timeout_still_slows_down(client, monkeypatch):
+    start = client.limiter.rate
+    answer_with(client, monkeypatch, requests.ReadTimeout("slow"), FakeResponse(200, text="ok"))
+    client._request("GET", URL)
+    assert client.limiter.rate == start / 2
+
+
+def test_server_errors_give_up_after_max_retries(client, monkeypatch):
+    left, pauses = answer_with(client, monkeypatch, FakeResponse(503), FakeResponse(503), FakeResponse(200))
+    with pytest.raises(GemError):
+        client._request("GET", URL)
+    assert len(left) == 1 and pauses == [5]  # no useless wait after the last try
+
+
+def test_only_drops_still_gives_up(client, monkeypatch):
+    start = client.limiter.rate
+    left, _ = answer_with(client, monkeypatch, *[dropped()] * DROP_RETRIES, FakeResponse(200))
+    with pytest.raises(GemError, match="dropped"):
+        client._request("GET", URL)
+    assert client.limiter.rate == start and len(left) == 1

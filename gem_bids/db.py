@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS bids (
     department         TEXT,
     start_at           TEXT,                    -- ISO 8601, +05:30
     end_at             TEXT NOT NULL,
-    status             TEXT NOT NULL,           -- active | cancelled | closed | unlisted
+    status             TEXT NOT NULL,           -- active | closing | closed | cancelled | unlisted
     gem_status_code    INTEGER,
     is_cancelled       INTEGER DEFAULT 0,
     is_high_value      INTEGER DEFAULT 0,
@@ -166,6 +166,24 @@ CREATE TABLE IF NOT EXISTS listing_days (
     day           TEXT PRIMARY KEY,             -- bid end date 'YYYY-MM-DD'
     completed_at  TEXT NOT NULL,                -- when every page of that day was read
     found         INTEGER NOT NULL              -- bids GeM listed for that day
+);
+
+-- Daily run, cancel step 1B: GeM's count of cancelled bids per past end-date day.
+-- A day is only read again when its count changes.
+CREATE TABLE IF NOT EXISTS cancel_counts (
+    day           TEXT PRIMARY KEY,             -- bid end date 'YYYY-MM-DD'
+    found         INTEGER NOT NULL,             -- cancelled bids GeM listed for that day
+    checked_at    TEXT NOT NULL
+);
+
+-- Daily run resume: what today's daily run has finished so far (steps, pages, searches)
+-- and the night's change lists. A stopped run continues from here; the row is
+-- deleted when all steps have run.
+CREATE TABLE IF NOT EXISTS daily_state (
+    day           TEXT PRIMARY KEY,             -- the run's date 'YYYY-MM-DD'
+    run_id        INTEGER NOT NULL,             -- the run that saved it last
+    state         TEXT NOT NULL,                -- JSON
+    updated_at    TEXT NOT NULL
 );
 
 -- GeM corrigenda (official amendments) per bid, as listed by "View Corrigendum".
@@ -338,17 +356,24 @@ def finish_run(con: sqlite3.Connection, run_id: int, status: str, **counts: Any)
 
 
 # ----------------------------------------------------------------------- bids
-def upsert_bid(con: sqlite3.Connection, row: dict, run_id: int) -> str:
-    """Insert or update one bid. Returns 'new', 'updated' or 'same'."""
+def upsert_bid(con: sqlite3.Connection, row: dict, run_id: int, status: str | None = None) -> str:
+    """Insert or update one bid. Returns 'new', 'updated' or 'same'.
+
+    status: the list the record was read from decides the status. Default 'active'
+    (ongoing list); the daily run passes 'closing' / 'closed' for the ended list and
+    'cancelled' for the cancelled list. A record GeM flags as cancelled is always
+    'cancelled'.
+    """
     ts = now_ist()
-    status = "cancelled" if row["is_cancelled"] else "active"
+    status = "cancelled" if row["is_cancelled"] else (status or "active")
     old = con.execute(
         "SELECT end_at, status, content_hash FROM bids WHERE bid_id = ?", (row["bid_id"],)
     ).fetchone()
 
     if old is None:
-        cols = BID_COLS + ["status", "first_seen_at", "last_seen_at", "last_seen_run_id", "updated_at"]
-        vals = [row[c] for c in BID_COLS] + [status, ts, ts, run_id, ts]
+        cols = BID_COLS + ["status", "first_seen_at", "last_seen_at", "last_seen_run_id", "updated_at",
+                           "closed_at"]
+        vals = [row[c] for c in BID_COLS] + [status, ts, ts, run_id, ts, ts if status == "closed" else None]
         con.execute(f"INSERT INTO bids({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals)
         _ensure_documents(con, row)
         return "new"
@@ -368,9 +393,10 @@ def upsert_bid(con: sqlite3.Connection, row: dict, run_id: int) -> str:
 
     sets = ", ".join(f"{c} = ?" for c in BID_COLS if c != "bid_id")
     con.execute(
-        f"UPDATE bids SET {sets}, status = ?, last_seen_at = ?, last_seen_run_id = ?, closed_at = NULL"
+        f"UPDATE bids SET {sets}, status = ?, last_seen_at = ?, last_seen_run_id = ?, "
+        f"closed_at = CASE WHEN ? = 'closed' THEN COALESCE(closed_at, ?) END"
         f"{', updated_at = ?' if changes else ''} WHERE bid_id = ?",
-        [row[c] for c in BID_COLS if c != "bid_id"] + [status, ts, run_id]
+        [row[c] for c in BID_COLS if c != "bid_id"] + [status, ts, run_id, status, ts]
         + ([ts] if changes else []) + [row["bid_id"]],
     )
     _ensure_documents(con, row)
@@ -397,10 +423,12 @@ def _ensure_documents(con: sqlite3.Connection, row: dict) -> None:
 def close_unseen(con: sqlite3.Connection, run_id: int, seen_since: str) -> tuple[int, int]:
     """After a COMPLETE listing (possibly resumed over several runs): bids not seen
     since `seen_since` are closed (end passed) or 'unlisted' (removed before their
-    end date, e.g. withdrawn)."""
+    end date, e.g. withdrawn).
+    Only 'active' bids: cancelled bids are never in the ongoing list (they come from
+    GeM's cancelled list), and 'closing' bids are confirmed by the daily run."""
     ts = now_ist()
     rows = con.execute(
-        "SELECT bid_id, status, end_at FROM bids WHERE status IN ('active','cancelled') "
+        "SELECT bid_id, status, end_at FROM bids WHERE status = 'active' "
         "AND last_seen_at < ?", (seen_since,)
     ).fetchall()
     closed = unlisted = 0
@@ -428,6 +456,66 @@ def close_expired(con: sqlite3.Connection) -> int:
     )
     con.commit()
     return cur.rowcount
+
+
+# ----------------------------------------------------------------- daily run
+def last_success_day(con: sqlite3.Connection, kind: str = "daily") -> str | None:
+    """'YYYY-MM-DD' on which the last successful run of this kind started."""
+    r = con.execute("SELECT started_at FROM sync_runs WHERE kind = ? AND status = 'success' "
+                    "ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
+    return r["started_at"][:10] if r else None
+
+
+def bids_ending_on(con: sqlite3.Connection, day: str, statuses: Iterable[str]) -> dict[str, sqlite3.Row]:
+    """bid_number -> row for bids whose end date falls on `day` with one of `statuses`."""
+    st = list(statuses)
+    rows = con.execute(
+        f"SELECT bid_id, bid_number, status, end_at FROM bids WHERE end_at >= ? AND end_at < ? "
+        f"AND status IN ({', '.join('?' * len(st))})", (f"{day}T00:00", f"{day}T24:00", *st))
+    return {r["bid_number"]: r for r in rows}
+
+
+def bid_by_number(con: sqlite3.Connection, bid_number: str) -> sqlite3.Row | None:
+    return con.execute("SELECT bid_id, bid_number, status, end_at FROM bids WHERE bid_number = ?",
+                       (bid_number,)).fetchone()
+
+
+def cancel_count(con: sqlite3.Connection, day: str) -> int | None:
+    r = con.execute("SELECT found FROM cancel_counts WHERE day = ?", (day,)).fetchone()
+    return r["found"] if r else None
+
+
+def save_cancel_count(con: sqlite3.Connection, day: str, found: int) -> None:
+    con.execute("INSERT OR REPLACE INTO cancel_counts(day, found, checked_at) VALUES (?, ?, ?)",
+                (day, found, now_ist()))
+
+
+def close_closing(con: sqlite3.Connection, run_id: int) -> list[int]:
+    """'closing' (old rule: in the Bid/RA Status list, waiting 2 days) -> 'closed'.
+    The change is written to bid_changes like any other status change. Not committed."""
+    ts = now_ist()
+    ids = [r["bid_id"] for r in con.execute("SELECT bid_id FROM bids WHERE status = 'closing'")]
+    con.executemany(
+        "INSERT INTO bid_changes(bid_id, run_id, changed_at, field, old_value, new_value) "
+        "VALUES (?, ?, ?, 'status', 'closing', 'closed')", [(i, run_id, ts) for i in ids])
+    con.execute("UPDATE bids SET status = 'closed', closed_at = COALESCE(closed_at, ?), updated_at = ? "
+                "WHERE status = 'closing'", (ts, ts))
+    return ids
+
+
+def load_daily_state(con: sqlite3.Connection, day: str) -> dict | None:
+    r = con.execute("SELECT state FROM daily_state WHERE day = ?", (day,)).fetchone()
+    return json.loads(r["state"]) if r else None
+
+
+def save_daily_state(con: sqlite3.Connection, day: str, run_id: int, state: dict) -> None:
+    """Not committed here: the caller commits it together with the bids it describes."""
+    con.execute("INSERT OR REPLACE INTO daily_state(day, run_id, state, updated_at) VALUES (?, ?, ?, ?)",
+                (day, run_id, json.dumps(state, ensure_ascii=False), now_ist()))
+
+
+def clear_daily_state(con: sqlite3.Connection, day: str) -> None:
+    con.execute("DELETE FROM daily_state WHERE day = ?", (day,))
 
 
 # ------------------------------------------------------------ listing resume

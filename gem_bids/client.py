@@ -2,7 +2,8 @@
 
 Only uses what the public "All Bids" page itself uses in a normal browser:
   * GET  /all-bids                -> HTML page carrying a session CSRF token
-  * POST /all-bids-data           -> JSON listing (10 bids per page)
+  * POST /all-bids-data           -> JSON listing (10 bids per page): ongoing,
+                                     ended (Bid/RA Status) or cancelled bids, with search
   * GET  /showbidDocument/{id}    -> bid document PDF
   * GET  /showradocumentPdf/{id}  -> RA document PDF (bid-to-RA)
   * GET  /showdirectradocumentPdf/{id} -> RA document PDF (direct RA)
@@ -30,6 +31,12 @@ LIST_PAGE = f"{BASE}/all-bids"
 LIST_DATA = f"{BASE}/all-bids-data"
 CSRF_RE = re.compile(r"csrf_bd_gem_nk'\s*:\s*'([0-9a-f]{16,64})'")
 
+# The three lists of the All Bids page ("bidStatusType"). A bid is in exactly one
+# of them at a time (verified on GeM, Dec 2026).
+ONGOING = "ongoing_bids"      # open for bidding
+ENDED = "bidrastatus"         # "Bid/RA Status": end date has passed
+CANCELLED = "cancelled_bids"  # cancelled before or after the end date
+
 log = logging.getLogger(__name__)
 
 
@@ -46,6 +53,8 @@ class RateLimiter:
 
     * never more than `max_rate` requests per second in total, however many workers
     * GeM answers with an error (HTTP 5xx / 429, timeout): speed is halved at once
+    * GeM drops the connection without answering: retried after a short pause,
+      speed stays the same (see `_is_dropped_connection`)
     * 20 good answers in a row: speed goes up 25%, never above `max_rate`
     """
 
@@ -78,36 +87,85 @@ class RateLimiter:
                 self.rate, self._good = min(self.max_rate, self.rate * 1.25), 0
 
 
+# Dropped connections get their own, larger retry budget and a short pause.
+# Since Dec 2026 GeM drops ~30-50% of requests from scripts (a browser on the same
+# network is not affected), so 4 tries per page killed a full listing within
+# ~50 pages (0.4^4 = 2.6% per page). 0.5^15 is about 1 in 30,000 pages.
+# Every try still waits for the shared RateLimiter, so this never makes us faster
+# than GEM_REQUEST_DELAY allows.
+DROP_RETRIES = 15
+DROP_PAUSE = 2.0  # seconds
+
+
+def _is_dropped_connection(e: requests.RequestException) -> bool:
+    """True when GeM closed the connection without answering
+    ('Connection aborted.', RemoteDisconnected, connection reset).
+
+    It happens instantly, at any speed (also at 6 s between requests and at 3 a.m.),
+    so it is not a sign that we are too fast: slowing down for it only made a full
+    listing take ~5-9 hours instead of ~2-3.
+    Timeouts are different (GeM is slow to answer), so they still slow down.
+    """
+    if isinstance(e, requests.Timeout):
+        return False
+    return isinstance(e, (requests.ConnectionError, requests.exceptions.ChunkedEncodingError))
+
+
 class GemClient:
     def __init__(self, settings: Settings, limiter: RateLimiter | None = None):
         self.s = settings
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": settings.user_agent, "Accept-Language": "en"})
         self.csrf: str | None = None
+        self.drops = 0  # dropped connections that were retried (for the run summary)
         # one client per worker thread; they all share the same limiter
         self.limiter = limiter or RateLimiter(
             1.0 / settings.request_delay if settings.request_delay > 0 else 1000.0)  # 0 = tests only
 
     # ------------------------------------------------------------------ basics
     def _request(self, method: str, url: str, **kw) -> requests.Response:
+        """Send one request, retrying until GeM answers.
+
+        Two separate retry budgets:
+          * dropped connection: up to DROP_RETRIES tries, DROP_PAUSE s apart, same speed
+          * timeout / HTTP 429 / 5xx: up to GEM_MAX_RETRIES tries, 5-10-20-40-60 s
+            apart, and the shared speed is halved
+        """
         last_exc: Exception | None = None
-        for attempt in range(1, self.s.max_retries + 1):
+        drops = errors = 0
+        while True:
             self.limiter.wait()
             try:
                 r = self.session.request(method, url, timeout=self.s.timeout, **kw)
             except requests.RequestException as e:
                 last_exc = e
-                log.warning("network error %s %s (attempt %d): %s", method, url, attempt, e)
+                dropped = _is_dropped_connection(e)
+                if dropped:
+                    drops += 1
+                    self.drops += 1
+                    # one line per drop would flood the screen (GeM drops ~40%)
+                    (log.warning if drops % 5 == 0 else log.debug)(
+                        "GeM dropped the connection %d times for %s %s, retrying", drops, method, url)
+                else:
+                    errors += 1
+                    log.warning("network error %s %s (attempt %d): %s", method, url, errors, e)
             else:
                 if r.status_code == 429 or r.status_code >= 500:
                     last_exc = GemError(f"HTTP {r.status_code}")
-                    log.warning("HTTP %s for %s (attempt %d)", r.status_code, url, attempt)
+                    dropped = False
+                    errors += 1
+                    log.warning("HTTP %s for %s (attempt %d)", r.status_code, url, errors)
                 else:
                     self.limiter.ok()
                     return r
-            self.limiter.slow_down()
-            time.sleep(min(60, 5 * 2 ** (attempt - 1)))  # 5, 10, 20, 40 s
-        raise GemError(f"giving up on {url}: {last_exc}")
+            if drops >= DROP_RETRIES or errors >= self.s.max_retries:
+                raise GemError(f"giving up on {url} after {drops} dropped connections "
+                               f"and {errors} errors: {last_exc}")
+            if dropped:
+                time.sleep(DROP_PAUSE)
+            else:
+                self.limiter.slow_down()
+                time.sleep(min(60, 5 * 2 ** (errors - 1)))  # 5, 10, 20, 40, 60 s
 
     def refresh_session(self) -> None:
         """Start a fresh session and read the CSRF token from the listing page."""
@@ -128,11 +186,35 @@ class GemClient:
         end_from / end_to are 'YYYY-MM-DD' (bid end date filter, inclusive).
         Raises GemError instead of returning an empty result on failure.
         """
+        return self.list_page(ONGOING, page, end_from, end_to, sort)
+
+    def find_bid(self, bid_number: str, status: str, max_pages: int = 3) -> dict[str, Any] | None:
+        """Search one list (ONGOING / ENDED / CANCELLED) for a bid number.
+
+        GeM's search is fuzzy (a B bid also returns its R, a number returns similar
+        numbers), so only an EXACT b_bid_number match counts.
+        None = GeM answered and the bid is not in that list.
+        A failed request raises GemError: it is never reported as "not found".
+        """
+        for page in range(1, max_pages + 1):
+            resp = self.list_page(status, page, sort="Bid-Start-Date-Latest", search=bid_number)
+            for rec in resp["docs"]:
+                v = rec.get("b_bid_number")
+                if (v[0] if isinstance(v, list) and v else v) == bid_number:
+                    return rec
+            if not resp["docs"] or page * 10 >= resp["numFound"]:
+                return None
+        return None
+
+    def list_page(self, status: str, page: int, end_from: str = "", end_to: str = "",
+                  sort: str = "Bid-End-Date-Oldest", search: str = "") -> dict[str, Any]:
+        """One page (10 bids) of any All Bids list: ONGOING, ENDED or CANCELLED,
+        optionally filtered by end date and/or a search text."""
         payload = {
             "page": page,
-            "param": {"searchBid": "", "searchType": "fullText"},
+            "param": {"searchBid": search, "searchType": "fullText"},
             "filter": {
-                "bidStatusType": "ongoing_bids",
+                "bidStatusType": status,
                 "byType": "all",
                 "highBidValue": "",
                 "byEndDate": {"from": end_from, "to": end_to},

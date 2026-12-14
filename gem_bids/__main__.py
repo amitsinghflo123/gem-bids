@@ -4,7 +4,9 @@
   docs      download + parse bid / RA PDFs that are missing or changed
   corrigenda  read GeM's corrigenda (extensions, amendment PDFs) for open bids
   attachments  download files the PDFs link to (buyer ATC, spec, BOQ) + their text
-  run       list, then docs (what a daily scheduled job should call)
+  daily     the nightly update (README_DAILY_RULES.md): cancelled, new, extended,
+            closed bids + export. Schedule it once a day at ~1:00 AM.
+  run       list, then docs
   reparse   re-run the PDF parser on files already downloaded
   export    write bids (+ parsed PDF details) to JSONL or CSV
   stats     show counts and recent runs
@@ -59,6 +61,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--from-day", type=int, default=0,
                    help="skip the first N days (test runs: sample bids closing later)")
 
+    p = sub.add_parser("daily", help="nightly update: cancelled, new, extended, closed + export")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--full", action="store_true",
+                   help="read the whole ongoing list instead of only new bids (default: on Sundays)")
+    g.add_argument("--no-full", action="store_true", help="never read the whole list, also not on Sunday")
+    p.add_argument("--fresh", action="store_true",
+                   help="start today's run over instead of continuing a stopped one")
+
     p = sub.add_parser("docs", help="download + parse PDFs")
     p.add_argument("--limit", type=int, help="at most N documents this run")
 
@@ -112,6 +122,15 @@ def main(argv: list[str] | None = None) -> int:
                 pipeline.sync_attachments(settings, args.doc_limit)
             out = pipeline.export_structured(settings)
             print(f"\nDone. Results: {out}\\bids.jsonl")
+    elif args.cmd == "daily":
+        import sqlite3
+        from . import daily
+        full = True if args.full else (False if args.no_full else None)
+        run_id = daily.run_daily(settings, full=full, fresh=args.fresh)
+        con = sqlite3.connect(settings.db_path)
+        status = con.execute("SELECT status FROM sync_runs WHERE id=?", (run_id,)).fetchone()[0]
+        con.close()
+        return {"success": 0, "partial": 1}.get(status, 2)  # a scheduler sees partial / failed
     elif args.cmd == "corrigenda":
         pipeline.sync_corrigenda(settings, args.limit)
     elif args.cmd == "attachments":

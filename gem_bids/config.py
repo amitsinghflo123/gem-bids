@@ -57,8 +57,9 @@ def load_settings() -> Settings:
         request_delay=max(1.0, float(os.getenv("GEM_REQUEST_DELAY", "1.5"))),
         timeout=int(os.getenv("GEM_TIMEOUT", "60")),
         max_retries=int(os.getenv("GEM_MAX_RETRIES", "4")),
+        # Set a contact in .env via GEM_USER_AGENT if you want one; the default stays generic.
         user_agent=os.getenv(
-            "GEM_USER_AGENT", "LEAP-GeM-BidSync/0.1 (+contact: datascience@flodataanalytics.com)"
+            "GEM_USER_AGENT", "LEAP-GeM-BidSync/0.1"
         ),
         max_days_ahead=min(365, int(os.getenv("GEM_MAX_DAYS_AHEAD", "365"))),
         strip_emails=_bool("GEM_STRIP_EMAILS", False),

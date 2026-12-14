@@ -41,6 +41,11 @@ COMPLETE_THRESHOLD = 0.99
 # short is read once more in the opposite order.
 DAY_SORTS = ("Bid-Start-Date-Latest", "Bid-Start-Date-Oldest")
 
+# A day whose pages keep failing (GeM drops many connections) does not stop the run:
+# it is skipped and read again at the end. Only this many failed days IN A ROW mean
+# GeM is really down, and then the run stops.
+MAX_FAILED_DAYS_IN_A_ROW = 3
+
 
 # -------------------------------------------------------------------- listing
 def _bar(items, desc: str, unit: str):
@@ -101,15 +106,19 @@ _DONE = object()
 
 
 def sync_listing(s: Settings, days: int | None = None, max_pages: int | None = None,
-                 from_day: int = 0, fresh: bool = False) -> int:
+                 from_day: int = 0, fresh: bool = False, close: bool = True) -> int:
     """Crawl ongoing bids, one bid-end-date day at a time. Returns run id.
 
     Resumable: a day whose pages were all read within GEM_LISTING_RESUME_HOURS is
     skipped, so after Ctrl+C the next run continues with the remaining days
     (`fresh=True` re-reads everything).
+    A day that keeps failing is skipped and read again at the end; if it still
+    fails, the run is 'partial' and closes nothing (unseen bids may be on that day).
     max_pages limits the total number of listing pages (for test runs); a
     limited run is never treated as complete, so it never closes any bid.
     from_day skips the first N days (test runs: sample bids that close later).
+    close=False: only read and save, never change a status to closed / unlisted
+    (the daily run's Sunday sweep: there the ended list decides what is closed).
     """
     con = db.connect(s.db_path)
     client = GemClient(s)
@@ -125,13 +134,63 @@ def sync_listing(s: Settings, days: int | None = None, max_pages: int | None = N
     expected_total: int | None = None
     status = "failed"
     bar = None
+    day_found: dict[str, int] = {}  # GeM's count per day read in this run (counted once)
+    failed_days: list[str] = []      # days that still failed after their second try
+    slices_total = 0
+
+    def read_day(day: str) -> None:
+        """Read every page of one end-date day; raises GemError if GeM keeps failing."""
+        nonlocal new, updated, errors, pages_done, slices_total
+        day_done, day_ids = False, set()
+        for sort in DAY_SORTS:
+            page, day_done = 1, False
+            while True:
+                resp = client.list_bids(page, day, day, sort=sort)
+                if resp["docs"]:
+                    pages_done += 1  # empty days (Sundays, holidays) don't use up --max-pages
+                if day not in day_found:
+                    day_found[day] = resp["numFound"]
+                    slices_total += resp["numFound"]
+                added = 0
+                for rec in resp["docs"]:
+                    try:
+                        row = normalize(rec)
+                    except ValidationError as e:
+                        errors += 1
+                        log.warning("skipped invalid record: %s", e)
+                        continue
+                    day_ids.add(row["bid_id"])
+                    if row["bid_id"] in seen:
+                        continue
+                    seen.add(row["bid_id"])
+                    added += 1
+                    result = db.upsert_bid(con, row, run_id)
+                    new += result == "new"
+                    updated += result == "updated"
+                con.commit()
+                bar.update(min(added, max(0, bar.total - bar.n)))
+                if not resp["docs"] or page * 10 >= resp["numFound"]:
+                    day_done = True
+                    break
+                if max_pages and pages_done >= max_pages:
+                    break
+                page += 1
+            if not day_done or len(day_ids) >= day_found[day]:
+                break
+            log.info("end date %s: %d of %d bids after one pass, reading it again in another order",
+                     day, len(day_ids), day_found[day])
+        if day_done:
+            db.mark_day_complete(con, day, day_found[day])
+            con.commit()
+
     try:
         expected_total = client.list_bids(1)["numFound"]
         log.info("GeM reports %d ongoing bids/RAs", expected_total)
         target = min(expected_total, max_pages * 10) if max_pages else expected_total
         bar = tqdm(total=target, desc="Listing   ", unit="bid", dynamic_ncols=True, disable=None)
         today = date.today()
-        slices_total = 0
+        retry_later: list[str] = []
+        fails_in_a_row = 0
         for offset in range(from_day, days + 1):
             if max_pages and pages_done >= max_pages:
                 break
@@ -147,63 +206,52 @@ def sync_listing(s: Settings, days: int | None = None, max_pages: int | None = N
                 bar.update(min(found, max(0, bar.total - bar.n)))
                 continue
             bar.set_postfix_str(f"end date {day}")
-            found, day_done, day_ids = None, False, set()
-            for sort in DAY_SORTS:
-                page, day_done = 1, False
-                while True:
-                    resp = client.list_bids(page, day, day, sort=sort)
-                    if resp["docs"]:
-                        pages_done += 1  # empty days (Sundays, holidays) don't use up --max-pages
-                    if found is None:
-                        found = resp["numFound"]
-                        slices_total += found
-                    added = 0
-                    for rec in resp["docs"]:
-                        try:
-                            row = normalize(rec)
-                        except ValidationError as e:
-                            errors += 1
-                            log.warning("skipped invalid record: %s", e)
-                            continue
-                        day_ids.add(row["bid_id"])
-                        if row["bid_id"] in seen:
-                            continue
-                        seen.add(row["bid_id"])
-                        added += 1
-                        result = db.upsert_bid(con, row, run_id)
-                        new += result == "new"
-                        updated += result == "updated"
-                    con.commit()
-                    bar.update(min(added, max(0, bar.total - bar.n)))
-                    if not resp["docs"] or page * 10 >= resp["numFound"]:
-                        day_done = True
-                        break
-                    if max_pages and pages_done >= max_pages:
-                        break
-                    page += 1
-                if not day_done or len(day_ids) >= (found or 0):
-                    break
-                log.info("end date %s: %d of %d bids after one pass, reading it again in another order",
-                         day, len(day_ids), found)
-            if day_done:
-                db.mark_day_complete(con, day, found or 0)
-                con.commit()
+            try:
+                read_day(day)
+                fails_in_a_row = 0
+            except GemError as e:
+                fails_in_a_row += 1
+                if fails_in_a_row >= MAX_FAILED_DAYS_IN_A_ROW:
+                    raise GemError(f"{fails_in_a_row} end-date days in a row failed, GeM seems down "
+                                   f"(last: {e})") from e
+                log.warning("end date %s: GeM kept failing (%s) -> skipped for now, read again at the end",
+                            day, e)
+                retry_later.append(day)
+                client.csrf = None  # next request starts a fresh GeM session
+        for day in retry_later:  # second chance for days that failed
+            if max_pages and pages_done >= max_pages:
+                break
+            bar.set_postfix_str(f"end date {day} (2nd try)")
+            try:
+                read_day(day)
+                log.info("end date %s: read completely on the second try", day)
+            except GemError as e:
+                failed_days.append(day)
+                client.csrf = None
+                log.warning("end date %s: still failing (%s) -> run is partial, nothing will be closed",
+                            day, e)
         bar.close()
         if skipped_days:
             log.info("resumed: %d days (%d bids) were already read in the last %d h and were skipped",
                      skipped_days, skipped_bids, s.listing_resume_hours)
 
         collected = len(seen) + skipped_bids
-        complete = (not max_pages and not from_day and collected >= COMPLETE_THRESHOLD * expected_total)
+        # a day that could not be read may hold bids that are still open -> never "complete"
+        complete = (not max_pages and not from_day and not failed_days
+                    and collected >= COMPLETE_THRESHOLD * expected_total)
         if complete:
-            closed, unlisted = db.close_unseen(con, run_id, seen_since)
-            log.info("complete listing: %d bids closed, %d unlisted (removed before end date)", closed, unlisted)
+            if close:
+                closed, unlisted = db.close_unseen(con, run_id, seen_since)
+                log.info("complete listing: %d bids closed, %d unlisted (removed before end date)",
+                         closed, unlisted)
             status = "success"
         else:
             status = "partial"
             if not max_pages and not from_day:
-                log.warning("partial listing: %d of %d bids -> statuses of unseen bids left unchanged",
-                            collected, expected_total)
+                log.warning("partial listing: %d of %d bids%s -> statuses of unseen bids left unchanged",
+                            collected, expected_total,
+                            f", {len(failed_days)} days could not be read ({', '.join(failed_days)})"
+                            if failed_days else "")
     except GemError as e:
         log.error("listing sync FAILED: %s", e)
         status = "failed"
@@ -214,14 +262,21 @@ def sync_listing(s: Settings, days: int | None = None, max_pages: int | None = N
     finally:
         if bar is not None:
             bar.close()
-        expired = db.close_expired(con)
-        if expired:
-            log.info("%d bids passed their end date -> closed", expired)
+        if status == "failed":
+            # nothing (or almost nothing) was read, so end dates were not refreshed:
+            # closing by the old end date would close bids that were extended
+            log.warning("listing failed -> no bids closed by end date this time")
+        elif close:
+            expired = db.close_expired(con)
+            if expired:
+                log.info("%d bids passed their end date -> closed", expired)
         db.finish_run(con, run_id, status, expected_total=expected_total, collected=len(seen) + skipped_bids,
                       new_count=new, updated_count=updated, error_count=errors,
-                      notes=f"pages={pages_done} skipped_days={skipped_days}")
-        log.info("listing run %d: %s | expected=%s read=%d skipped(resume)=%d new=%d updated=%d invalid=%d",
-                 run_id, status, expected_total, len(seen), skipped_bids, new, updated, errors)
+                      notes=f"pages={pages_done} skipped_days={skipped_days} failed_days={len(failed_days)} "
+                            f"dropped={client.drops}")
+        log.info("listing run %d: %s | expected=%s read=%d skipped(resume)=%d new=%d updated=%d invalid=%d "
+                 "| GeM dropped %d connections (retried)",
+                 run_id, status, expected_total, len(seen), skipped_bids, new, updated, errors, client.drops)
         con.close()
     return run_id
 
